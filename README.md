@@ -4,6 +4,24 @@ I built this to show how I'd run the back office of a small importer on n8n. Kiv
 
 It all runs on your machine with one command, offline, against a local mock of Zoho. If you have a **real Zoho CRM and Zoho Books account**, the same workflows run against it once you switch one settings file: see [Run it against real Zoho](docs/zoho-setup.md). The web shop, help desk and chat stay mocked (more in [What is real and what is mocked](#what-is-real-and-what-is-mocked)). The AI step can call the real Claude API ([docs/ai-triage.md](docs/ai-triage.md)), and the export can write to a real Google Cloud bucket ([docs/google-cloud.md](docs/google-cloud.md)).
 
+## If you're hiring, start here
+
+I build n8n automations that a small business can trust with its orders and its money. In this project that means:
+
+- A web order is saved once, even when the shop sends it three times at once ([how I found and fixed that](docs/incidents/INC-001-duplicate-web-orders.md)).
+- A payment goes into Zoho Books once, even when Books saves it and then times out before answering ([retry queue](docs/workflows/12-retry-queue.md)).
+- The AI reads customer enquiries, but it can't invent a product or set a price. I gave it 8 wrong answers on purpose and the checks caught all 8 ([AI triage](docs/ai-triage.md)).
+- The bank statement gets matched to invoices, and every line that can't be matched comes with a reason a person can act on ([workflow 09](docs/workflows/09-bank-reconciliation.md)).
+- Bad data gets found every night and tracked until someone fixes it ([data checks](docs/workflows/06-nightly-data-checks.md)).
+
+If you only have five minutes:
+
+1. Skim [the workflows](#the-workflows) below.
+2. Read the [INC-001 incident write-up](docs/incidents/INC-001-duplicate-web-orders.md) to see how I troubleshoot from the logs to the root cause.
+3. Look at [Ask the database](docs/ask-the-database.md) to see how I let an AI write SQL without letting it break anything.
+4. Open [db/functions.sql](db/functions.sql) for the SQL behind the bank matching, the retry queue and the Books sync.
+5. Check [What I tested](#what-i-tested): 198 checks, all passing on the last run.
+
 ## The workflows
 
 | Workflow | What it does |
@@ -94,7 +112,7 @@ To run the whole test suite from a clean database (it takes about 10 minutes):
 ./scripts/test.sh
 ```
 
-## How it lines up with the job requirements
+## Skills, and where to see them
 
 | Requirement | Where to look |
 |---|---|
