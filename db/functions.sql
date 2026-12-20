@@ -453,8 +453,9 @@ BEGIN
                 UPDATE bank_transactions SET status = 'matched', review_reason = NULL WHERE id = t.id;
                 CONTINUE;
             ELSE
-                v_review := format('Names %s, but paid $%s and $%s is owed (difference $%s)',
-                                   v_names, t.amount, v_owed, t.amount - v_owed);
+                v_review := format('Names %s, but paid $%s and $%s is owed ($%s %s)',
+                                   v_names, t.amount, v_owed, abs(t.amount - v_owed),
+                                   CASE WHEN t.amount < v_owed THEN 'short' ELSE 'over' END);
             END IF;
         ELSE
             -- no reference: an open invoice for exactly this amount whose customer's surname is named

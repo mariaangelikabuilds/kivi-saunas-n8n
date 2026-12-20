@@ -13,7 +13,10 @@ later can find what it does, what it touches and what to check when it breaks.
 | 05 | [Support ticket intake](05-support-ticket-intake.md) | Help desk webhook (signed) | `support_tickets`, chat |
 | 06 | [Nightly data checks](06-nightly-data-checks.md) | Nightly 2:00 / run now | `dq_issues`, chat digest |
 | 07 | [Ops status API](07-ops-status-api.md) | GET from the status page | nothing (read only) |
-| 90 | [Zoho access token](90-zoho-access-token.md) | Called by 01, 02, 03 | token cache in `sync_state` |
+| 08 | [AI enquiry triage](08-ai-enquiry-triage.md) | Website enquiry webhook | `enquiries`, `ai_runs`, draft quotes, Zoho CRM leads, chat |
+| 09 | [Bank reconciliation](09-bank-reconciliation.md) | Bank statement CSV (webhook) | `bank_transactions`, payments, Zoho Books payments, chat |
+| 10 | [Daily sales export to Google Cloud](10-daily-sales-export-to-google-cloud.md) | Nightly 3:00 / run now | Cloud Storage files, `export_runs`, chat on failure |
+| 90 | [Zoho access token](90-zoho-access-token.md) | Called by 01, 02, 03, 08, 09 | token cache in `sync_state` |
 
 All times are Sydney time (`GENERIC_TIMEZONE=Australia/Sydney`). Every workflow except 00
 names 00 as its error workflow, and every one writes what it did to `integration_log`.

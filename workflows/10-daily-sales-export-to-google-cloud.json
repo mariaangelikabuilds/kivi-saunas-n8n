@@ -1,0 +1,419 @@
+{
+  "id": "kivi10gcsexport0",
+  "name": "10 Daily sales export to Google Cloud",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi10gcsexport0-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 10 Daily sales export to Google Cloud  (3:00 every night, or POST /webhook/ops/run/gcs-export)\nPuts yesterday's sales into a Google Cloud Storage bucket, one folder per day, ready for\nBigQuery (`gcp/bigquery.sql`) or Looker Studio.\n\n1. Works out the dates: yesterday (Sydney time), or `{\"from\": \"...\", \"to\": \"...\"}` when run\n   by hand to back-fill (31 days at most).\n2. Reads the order lines in SQL. No names, emails or phone numbers leave the database: only\n   the customer's state and type.\n3. Signs in to Google as a **service account** (signed JWT, OAuth token), uploads one\n   newline-delimited JSON file per day to `order_lines/dt=YYYY-MM-DD/part-000.ndjson` plus a\n   `_manifest.json`, and checks Google's MD5 of each file against its own. Running a day\n   again replaces its files, so a re-run never doubles the numbers.\n4. Records the run in `export_runs` and checks it against an independent SQL total. A\n   mismatch or a failed upload goes to the team chat.\n\nLocally it runs against a GCS emulator and a mock token endpoint (see docs/google-cloud.md).",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n02",
+      "name": "Every night at 3:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/gcs-export",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "68c6828e-fb6a-5635-943b-6a0960a26f0f"
+    },
+    {
+      "id": "kivi10gcsexport0-n04",
+      "name": "Pick the dates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Scheduled run: yesterday in Sydney. Run by hand: {\"from\": \"2026-12-01\", \"to\": \"2026-12-07\"}.\nconst body = $json.body || {};\nconst today = DateTime.now().setZone('Australia/Sydney').startOf('day');\nconst yesterday = today.minus({ days: 1 }).toISODate();\nconst from = body.from || body.date || yesterday;\nconst to = body.to || body.date || from;\nconst f = DateTime.fromISO(from, { zone: 'Australia/Sydney' });\nconst t = DateTime.fromISO(to, { zone: 'Australia/Sydney' });\nconst fail = (error) => [{ json: { ok: false, error } }];\nif (!f.isValid || !t.isValid || !/^\\d{4}-\\d{2}-\\d{2}$/.test(from) || !/^\\d{4}-\\d{2}-\\d{2}$/.test(to)) {\n  return fail(`dates must look like 2026-12-01 (got from=${from}, to=${to})`);\n}\nif (t < f) return fail(`\"to\" (${to}) is before \"from\" (${from})`);\nif (t >= today) return fail(`${to} isn't over yet in Sydney: export up to ${yesterday}`);\nconst days = Math.round(t.diff(f, 'days').days) + 1;\nif (days > 31) return fail(`${days} days asked for: export 31 days at most per run`);\nconst list = Array.from({ length: days }, (_, i) => f.plus({ days: i }).toISODate());\nreturn [{ json: { ok: true, from, to, days: list } }];\n"
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n05",
+      "name": "Dates make sense?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Dates make sense?-c1",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n06",
+      "name": "Say what's wrong",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { ok: false, status: 'rejected', error: $json.error } }];\n"
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n07",
+      "name": "Read order lines",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (o.order_date AT TIME ZONE 'Australia/Sydney')::date::text AS sale_date,\n       o.order_number, o.channel, o.status AS order_status,\n       c.state AS customer_state, c.customer_type,\n       ol.sku, p.name AS product_name, p.category,\n       ol.qty, ol.unit_price, ol.line_total,\n       to_char(o.order_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS ordered_at\n\nFROM orders o\nJOIN order_lines ol ON ol.order_id = o.id\nJOIN products p     ON p.sku = ol.sku\nJOIN customers c    ON c.id = o.customer_id\nWHERE o.status <> 'cancelled'\n  AND (o.order_date AT TIME ZONE 'Australia/Sydney')::date BETWEEN $1::date AND $2::date\n\nORDER BY sale_date, o.order_number, ol.id",
+        "options": {
+          "queryReplacement": "={{ [$json.from, $json.to] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi10gcsexport0-n08",
+      "name": "Upload to Google Cloud Storage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// Google service-account sign-in done by hand, so every step is visible: build a JWT,\n// sign it with the key's private key (RS256), swap it for an access token, then call the\n// Cloud Storage JSON API. Against real Google this is the same code with a real key file.\nconst crypto = require('crypto');\nconst fs = require('fs');\nconst helpers = this.helpers;\nconst range = $('Pick the dates').first().json;\nconst bucket = $env.GCS_BUCKET;\nconst api = $env.GCS_API_URL.replace(/\\/$/, '');\nconst lines = $input.all().map((i) => i.json).filter((r) => r.sale_date);\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst files = [];\nconst result = (ok, error) => [{ json: { ok, error: error || null, files,\n  target: `gs://${bucket}/order_lines`, from: range.from, to: range.to,\n  row_count: files.filter((f) => f.kind === 'data').reduce((s, f) => s + f.rows, 0),\n  revenue_ex_gst: Math.round(files.filter((f) => f.kind === 'data').reduce((s, f) => s + f.revenue, 0) * 100) / 100 } }];\n\nasync function call(opts, what) {\n  for (let attempt = 1; attempt <= 4; attempt++) {\n    let res;\n    try {\n      res = await helpers.httpRequest({ ...opts, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 20000 });\n    } catch (e) {\n      if (attempt < 4) { await sleep(800 * attempt); continue; }\n      throw new Error(`${what}: ${e.message}`);\n    }\n    if ((res.statusCode === 429 || res.statusCode >= 500) && attempt < 4) { await sleep(800 * attempt); continue; }\n    const body = typeof res.body === 'string' ? (() => { try { return JSON.parse(res.body); } catch (e) { return res.body; } })() : res.body;\n    if (res.statusCode >= 200 && res.statusCode < 300) return body;\n    const msg = (body && (body.error_description || (body.error && body.error.message) || body.error)) || JSON.stringify(body).slice(0, 200);\n    throw new Error(`${what}: HTTP ${res.statusCode} ${msg}`);\n  }\n}\n\nlet token;\ntry {\n  const key = JSON.parse(fs.readFileSync($env.GCP_SA_KEY_FILE, 'utf8'));\n  const now = Math.floor(Date.now() / 1000);\n  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');\n  const unsigned = `${b64({ alg: 'RS256', typ: 'JWT', kid: key.private_key_id })}.${b64({\n    iss: key.client_email, scope: 'https://www.googleapis.com/auth/devstorage.read_write',\n    aud: key.token_uri, iat: now, exp: now + 3600 })}`;\n  const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(key.private_key).toString('base64url');\n  const tok = await call({ method: 'POST', url: key.token_uri, json: true,\n    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n    body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${unsigned}.${signature}` },\n    'Google sign-in');\n  token = tok.access_token;\n} catch (e) {\n  return result(false, e.message);\n}\n\nasync function put(name, content, contentType) {\n  const md5 = crypto.createHash('md5').update(content).digest('base64');\n  const obj = await call({ method: 'POST', url: `${api}/upload/storage/v1/b/${bucket}/o`,\n    qs: { uploadType: 'media', name }, body: content, json: false,\n    headers: { Authorization: `Bearer ${token}`, 'Content-Type': contentType } }, `upload ${name}`);\n  // Google returns the MD5 of what it stored: if it differs, the file arrived damaged\n  if (obj && obj.md5Hash && obj.md5Hash !== md5) throw new Error(`upload ${name}: checksum mismatch`);\n  return { md5, generation: obj && obj.generation ? String(obj.generation) : null };\n}\n\ntry {\n  for (const day of range.days) {\n    const dayLines = lines.filter((r) => r.sale_date === day).map((r) => ({\n      ...r, qty: Number(r.qty), unit_price: Number(r.unit_price), line_total: Number(r.line_total) }));\n    const folder = `order_lines/dt=${day}`;\n    const revenue = Math.round(dayLines.reduce((s, r) => s + r.line_total, 0) * 100) / 100;\n    if (dayLines.length) {\n      const name = `${folder}/part-000.ndjson`;\n      const saved = await put(name, dayLines.map((r) => JSON.stringify(r)).join('\\n') + '\\n', 'application/x-ndjson');\n      files.push({ kind: 'data', name, rows: dayLines.length, revenue, md5: saved.md5 });\n    }\n    // Written for empty days too, so \"no sales\" can be told apart from \"export didn't run\"\n    const manifest = { date: day, rows: dayLines.length, revenue_ex_gst: revenue,\n      files: dayLines.length ? ['part-000.ndjson'] : [], exported_at: new Date().toISOString(),\n      source: 'kivi_ops.orders + order_lines', execution: $execution.id };\n    const m = await put(`${folder}/_manifest.json`, JSON.stringify(manifest, null, 2), 'application/json');\n    files.push({ kind: 'manifest', name: `${folder}/_manifest.json`, rows: 0, revenue: 0, md5: m.md5 });\n  }\n} catch (e) {\n  return result(false, e.message);\n}\nreturn result(true);\n"
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n09",
+      "name": "Record the export",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH db AS (\n    SELECT count(*)::int AS n, coalesce(sum(ol.line_total), 0)::numeric(14,2) AS revenue\n\nFROM orders o\nJOIN order_lines ol ON ol.order_id = o.id\nJOIN products p     ON p.sku = ol.sku\nJOIN customers c    ON c.id = o.customer_id\nWHERE o.status <> 'cancelled'\n  AND (o.order_date AT TIME ZONE 'Australia/Sydney')::date BETWEEN $1::date AND $2::date\n\n)\nINSERT INTO export_runs (target, from_date, to_date, files, row_count, revenue_ex_gst,\n                         db_row_count, db_revenue, status, error)\nSELECT $3, $1::date, $2::date, $4::jsonb, $5::int, $6::numeric, db.n, db.revenue,\n       CASE WHEN NOT $7::boolean THEN 'failed'\n            WHEN db.n = $5::int AND db.revenue = $6::numeric THEN 'ok'\n            ELSE 'mismatch' END,\n       NULLIF($8, '')\nFROM db\nRETURNING id, status, target, to_char(from_date, 'YYYY-MM-DD') AS from_date,\n          to_char(to_date, 'YYYY-MM-DD') AS to_date, row_count, revenue_ex_gst,\n          db_row_count, db_revenue, error, files",
+        "options": {
+          "queryReplacement": "={{ [$json.from, $json.to, $json.target, JSON.stringify($json.files), $json.row_count, $json.revenue_ex_gst, String($json.ok), $json.error || ''] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n10",
+      "name": "Export OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Export OK?-c1",
+              "leftValue": "={{ $json.status === 'ok' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n11",
+      "name": "Alert the team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        40
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: ($json.status === 'failed'\n    ? `:warning: Sales export to Google Cloud for ${$json.from_date} to ${$json.to_date} failed: ${$json.error}. Run it again with POST /webhook/ops/run/gcs-export {\"from\": \"${$json.from_date}\", \"to\": \"${$json.to_date}\"}.`\n    : `:warning: Sales export for ${$json.from_date} to ${$json.to_date} doesn't add up: files have ${$json.row_count} lines / $${$json.revenue_ex_gst}, the database has ${$json.db_row_count} / $${$json.db_revenue}.`) }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi10gcsexport0-n12",
+      "name": "Log export",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['10 Daily sales export to Google Cloud', $execution.id, 'gcs_export', $('Record the export').first().json.status === 'ok' ? 'info' : 'error', `Export ${$('Record the export').first().json.from_date}..${$('Record the export').first().json.to_date}: ` + $('Record the export').first().json.status + ', ' + $('Record the export').first().json.row_count + ' lines', String($('Record the export').first().json.id), JSON.stringify({ files: $('Record the export').first().json.files.length, error: $('Record the export').first().json.error })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi10gcsexport0-n13",
+      "name": "Export summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const r = $('Record the export').first().json;\nreturn [{ json: { ok: r.status === 'ok', export_id: r.id, status: r.status, target: r.target,\n  from: r.from_date, to: r.to_date, rows: r.row_count, revenue_ex_gst: Number(r.revenue_ex_gst),\n  db_rows: r.db_row_count, db_revenue: Number(r.db_revenue), error: r.error,\n  files: r.files.map((f) => f.name) } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Every night at 3:00": {
+      "main": [
+        [
+          {
+            "node": "Pick the dates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Pick the dates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick the dates": {
+      "main": [
+        [
+          {
+            "node": "Dates make sense?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dates make sense?": {
+      "main": [
+        [
+          {
+            "node": "Read order lines",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Say what's wrong",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read order lines": {
+      "main": [
+        [
+          {
+            "node": "Upload to Google Cloud Storage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload to Google Cloud Storage": {
+      "main": [
+        [
+          {
+            "node": "Record the export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record the export": {
+      "main": [
+        [
+          {
+            "node": "Export OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Export OK?": {
+      "main": [
+        [
+          {
+            "node": "Log export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert the team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert the team": {
+      "main": [
+        [
+          {
+            "node": "Log export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log export": {
+      "main": [
+        [
+          {
+            "node": "Export summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

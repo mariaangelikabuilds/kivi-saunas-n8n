@@ -1,7 +1,8 @@
 # Kivi Saunas ops automation: local demo stack
 # postgres  = the operations database (orders, stock, purchasing, finance, support)
-# mock-apis = a MOCK of Zoho CRM / Zoho Books / the Claude API / a chat webhook, plus the status page
-#             (switch to real Zoho with .env.zoho: docs/zoho-setup.md; real Claude with .env.ai: docs/ai-triage.md)
+# mock-apis = a MOCK of Zoho CRM / Zoho Books / the Claude API / Google's token endpoint / a chat
+#             webhook, plus the status page (real Zoho: docs/zoho-setup.md; real Claude: docs/ai-triage.md)
+# fake-gcs  = a local Google Cloud Storage emulator (real GCS: docs/google-cloud.md)
 # n8n       = the automation engine running the workflows in ./workflows
 services:
   postgres:
@@ -37,14 +38,22 @@ services:
       N8N_STATUS_URL: http://localhost:5678/webhook/ops-status
       SAMPLE_DATA: /zoho/sample_data.json
       AI_FIXTURES: /ai/enquiries.json
-    volumes: ["./mock-apis:/app:ro", "./zoho:/zoho:ro", "./ai:/ai:ro"]
+      GCP_SA_KEY_FILE: /gcp/local-service-account.json
+    volumes: ["./mock-apis:/app:ro", "./zoho:/zoho:ro", "./ai:/ai:ro", "./gcp:/gcp:ro"]
     ports: ["8080:8080"]
+
+  fake-gcs:
+    # Speaks the Google Cloud Storage JSON API, so workflow 10 uses the same upload calls as on GCP
+    image: fsouza/fake-gcs-server:latest
+    command: ["-scheme", "http", "-port", "4443", "-external-url", "http://fake-gcs:4443", "-backend", "memory"]
+    ports: ["4443:4443"]
 
   n8n:
     image: n8nio/n8n:latest
     depends_on:
       postgres: { condition: service_healthy }
       mock-apis: { condition: service_started }
+      fake-gcs: { condition: service_started }
     environment:
       # n8n keeps its own data (workflows, executions) in a separate database on the same server
       DB_TYPE: postgresdb
@@ -61,7 +70,7 @@ services:
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_PERSONALIZATION_ENABLED: "false"
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
-      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto,fs   # fs: workflow 10 reads the service-account key file
       # Values the workflows read with $env (in production: n8n credentials / a secret manager).
       # Defaults point at the local mock. `docker compose --env-file .env.zoho up -d` (or
       # scripts/use-real-zoho.sh) points them at your real Zoho account instead.
@@ -80,7 +89,13 @@ services:
       LLM_API_VERSION: ${LLM_API_VERSION:-2023-06-01}
       LLM_MODEL: ${LLM_MODEL:-mock-enquiry-reader}
       LLM_EFFORT: ${LLM_EFFORT:-}
+      # Google Cloud export (workflow 10). Defaults: the local storage emulator and a throwaway key
+      # made by scripts/setup.sh. .env.gcp (docs/google-cloud.md) switches to a real bucket.
+      GCS_API_URL: ${GCS_API_URL:-http://fake-gcs:4443}
+      GCS_BUCKET: ${GCS_BUCKET:-kivi-exports}
+      GCP_SA_KEY_FILE: ${GCP_SA_KEY_FILE:-/gcp/local-service-account.json}
     ports: ["5678:5678"]
     volumes:
       - ./workflows:/workflows:ro
       - ./n8n:/n8n-setup:ro
+      - ./gcp:/gcp:ro

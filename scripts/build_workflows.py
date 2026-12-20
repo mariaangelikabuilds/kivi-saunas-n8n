@@ -1510,6 +1510,205 @@ w.chain(load, match, tok, pay, save, summ, msg, post, lg, done)
 workflows.append(w)
 
 
+# =====================================================================================
+# 10 Daily sales export to Google Cloud
+# =====================================================================================
+EXPORT_LINES_SQL = """
+    FROM orders o
+    JOIN order_lines ol ON ol.order_id = o.id
+    JOIN products p     ON p.sku = ol.sku
+    JOIN customers c    ON c.id = o.customer_id
+    WHERE o.status <> 'cancelled'
+      AND (o.order_date AT TIME ZONE 'Australia/Sydney')::date BETWEEN $1::date AND $2::date
+"""
+w = WF("kivi10gcsexport0", "10 Daily sales export to Google Cloud", """
+## 10 Daily sales export to Google Cloud  (3:00 every night, or POST /webhook/ops/run/gcs-export)
+Puts yesterday's sales into a Google Cloud Storage bucket, one folder per day, ready for
+BigQuery (`gcp/bigquery.sql`) or Looker Studio.
+
+1. Works out the dates: yesterday (Sydney time), or `{"from": "...", "to": "..."}` when run
+   by hand to back-fill (31 days at most).
+2. Reads the order lines in SQL. No names, emails or phone numbers leave the database: only
+   the customer's state and type.
+3. Signs in to Google as a **service account** (signed JWT, OAuth token), uploads one
+   newline-delimited JSON file per day to `order_lines/dt=YYYY-MM-DD/part-000.ndjson` plus a
+   `_manifest.json`, and checks Google's MD5 of each file against its own. Running a day
+   again replaces its files, so a re-run never doubles the numbers.
+4. Records the run in `export_runs` and checks it against an independent SQL total. A
+   mismatch or a failed upload goes to the team chat.
+
+Locally it runs against a GCS emulator and a mock token endpoint (see docs/google-cloud.md).
+""")
+sch = schedule(w, "Every night at 3:00", {"field": "days", "triggerAtHour": 3}, [0, -100])
+rn = run_now(w, [0, 100], "gcs-export")
+dates = code(w, "Pick the dates", r"""
+    // Scheduled run: yesterday in Sydney. Run by hand: {"from": "2026-12-01", "to": "2026-12-07"}.
+    const body = $json.body || {};
+    const today = DateTime.now().setZone('Australia/Sydney').startOf('day');
+    const yesterday = today.minus({ days: 1 }).toISODate();
+    const from = body.from || body.date || yesterday;
+    const to = body.to || body.date || from;
+    const f = DateTime.fromISO(from, { zone: 'Australia/Sydney' });
+    const t = DateTime.fromISO(to, { zone: 'Australia/Sydney' });
+    const fail = (error) => [{ json: { ok: false, error } }];
+    if (!f.isValid || !t.isValid || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      return fail(`dates must look like 2026-12-01 (got from=${from}, to=${to})`);
+    }
+    if (t < f) return fail(`"to" (${to}) is before "from" (${from})`);
+    if (t >= today) return fail(`${to} isn't over yet in Sydney: export up to ${yesterday}`);
+    const days = Math.round(t.diff(f, 'days').days) + 1;
+    if (days > 31) return fail(`${days} days asked for: export 31 days at most per run`);
+    const list = Array.from({ length: days }, (_, i) => f.plus({ days: i }).toISODate());
+    return [{ json: { ok: true, from, to, days: list } }];
+""", [220, 0])
+okd = iff(w, "Dates make sense?", "$json.ok", [440, 0])
+nope = code(w, "Say what's wrong", "return [{ json: { ok: false, status: 'rejected', error: $json.error } }];", [660, 160])
+rows = sql(w, "Read order lines", """
+    SELECT (o.order_date AT TIME ZONE 'Australia/Sydney')::date::text AS sale_date,
+           o.order_number, o.channel, o.status AS order_status,
+           c.state AS customer_state, c.customer_type,
+           ol.sku, p.name AS product_name, p.category,
+           ol.qty, ol.unit_price, ol.line_total,
+           to_char(o.order_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS ordered_at
+""" + EXPORT_LINES_SQL + """
+    ORDER BY sale_date, o.order_number, ol.id
+""", [660, -100], "[$json.from, $json.to]", executeOnce=True, alwaysOutputData=True)
+up = code(w, "Upload to Google Cloud Storage", r"""
+    // Google service-account sign-in done by hand, so every step is visible: build a JWT,
+    // sign it with the key's private key (RS256), swap it for an access token, then call the
+    // Cloud Storage JSON API. Against real Google this is the same code with a real key file.
+    const crypto = require('crypto');
+    const fs = require('fs');
+    const helpers = this.helpers;
+    const range = $('Pick the dates').first().json;
+    const bucket = $env.GCS_BUCKET;
+    const api = $env.GCS_API_URL.replace(/\/$/, '');
+    const lines = $input.all().map((i) => i.json).filter((r) => r.sale_date);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const files = [];
+    const result = (ok, error) => [{ json: { ok, error: error || null, files,
+      target: `gs://${bucket}/order_lines`, from: range.from, to: range.to,
+      row_count: files.filter((f) => f.kind === 'data').reduce((s, f) => s + f.rows, 0),
+      revenue_ex_gst: Math.round(files.filter((f) => f.kind === 'data').reduce((s, f) => s + f.revenue, 0) * 100) / 100 } }];
+
+    async function call(opts, what) {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        let res;
+        try {
+          res = await helpers.httpRequest({ ...opts, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 20000 });
+        } catch (e) {
+          if (attempt < 4) { await sleep(800 * attempt); continue; }
+          throw new Error(`${what}: ${e.message}`);
+        }
+        if ((res.statusCode === 429 || res.statusCode >= 500) && attempt < 4) { await sleep(800 * attempt); continue; }
+        const body = typeof res.body === 'string' ? (() => { try { return JSON.parse(res.body); } catch (e) { return res.body; } })() : res.body;
+        if (res.statusCode >= 200 && res.statusCode < 300) return body;
+        const msg = (body && (body.error_description || (body.error && body.error.message) || body.error)) || JSON.stringify(body).slice(0, 200);
+        throw new Error(`${what}: HTTP ${res.statusCode} ${msg}`);
+      }
+    }
+
+    let token;
+    try {
+      const key = JSON.parse(fs.readFileSync($env.GCP_SA_KEY_FILE, 'utf8'));
+      const now = Math.floor(Date.now() / 1000);
+      const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+      const unsigned = `${b64({ alg: 'RS256', typ: 'JWT', kid: key.private_key_id })}.${b64({
+        iss: key.client_email, scope: 'https://www.googleapis.com/auth/devstorage.read_write',
+        aud: key.token_uri, iat: now, exp: now + 3600 })}`;
+      const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(key.private_key).toString('base64url');
+      const tok = await call({ method: 'POST', url: key.token_uri, json: true,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${unsigned}.${signature}` },
+        'Google sign-in');
+      token = tok.access_token;
+    } catch (e) {
+      return result(false, e.message);
+    }
+
+    async function put(name, content, contentType) {
+      const md5 = crypto.createHash('md5').update(content).digest('base64');
+      const obj = await call({ method: 'POST', url: `${api}/upload/storage/v1/b/${bucket}/o`,
+        qs: { uploadType: 'media', name }, body: content, json: false,
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': contentType } }, `upload ${name}`);
+      // Google returns the MD5 of what it stored: if it differs, the file arrived damaged
+      if (obj && obj.md5Hash && obj.md5Hash !== md5) throw new Error(`upload ${name}: checksum mismatch`);
+      return { md5, generation: obj && obj.generation ? String(obj.generation) : null };
+    }
+
+    try {
+      for (const day of range.days) {
+        const dayLines = lines.filter((r) => r.sale_date === day).map((r) => ({
+          ...r, qty: Number(r.qty), unit_price: Number(r.unit_price), line_total: Number(r.line_total) }));
+        const folder = `order_lines/dt=${day}`;
+        const revenue = Math.round(dayLines.reduce((s, r) => s + r.line_total, 0) * 100) / 100;
+        if (dayLines.length) {
+          const name = `${folder}/part-000.ndjson`;
+          const saved = await put(name, dayLines.map((r) => JSON.stringify(r)).join('\n') + '\n', 'application/x-ndjson');
+          files.push({ kind: 'data', name, rows: dayLines.length, revenue, md5: saved.md5 });
+        }
+        // Written for empty days too, so "no sales" can be told apart from "export didn't run"
+        const manifest = { date: day, rows: dayLines.length, revenue_ex_gst: revenue,
+          files: dayLines.length ? ['part-000.ndjson'] : [], exported_at: new Date().toISOString(),
+          source: 'kivi_ops.orders + order_lines', execution: $execution.id };
+        const m = await put(`${folder}/_manifest.json`, JSON.stringify(manifest, null, 2), 'application/json');
+        files.push({ kind: 'manifest', name: `${folder}/_manifest.json`, rows: 0, revenue: 0, md5: m.md5 });
+      }
+    } catch (e) {
+      return result(false, e.message);
+    }
+    return result(true);
+""", [880, -100])
+rec = sql(w, "Record the export", """
+    WITH db AS (
+        SELECT count(*)::int AS n, coalesce(sum(ol.line_total), 0)::numeric(14,2) AS revenue
+""" + EXPORT_LINES_SQL + """
+    )
+    INSERT INTO export_runs (target, from_date, to_date, files, row_count, revenue_ex_gst,
+                             db_row_count, db_revenue, status, error)
+    SELECT $3, $1::date, $2::date, $4::jsonb, $5::int, $6::numeric, db.n, db.revenue,
+           CASE WHEN NOT $7::boolean THEN 'failed'
+                WHEN db.n = $5::int AND db.revenue = $6::numeric THEN 'ok'
+                ELSE 'mismatch' END,
+           NULLIF($8, '')
+    FROM db
+    RETURNING id, status, target, to_char(from_date, 'YYYY-MM-DD') AS from_date,
+              to_char(to_date, 'YYYY-MM-DD') AS to_date, row_count, revenue_ex_gst,
+              db_row_count, db_revenue, error, files
+""", [1100, -100],
+    "[$json.from, $json.to, $json.target, JSON.stringify($json.files), $json.row_count, $json.revenue_ex_gst, "
+    "String($json.ok), $json.error || '']")
+okx = iff(w, "Export OK?", "$json.status === 'ok'", [1320, -100])
+warn = chat(w, "Alert the team", """($json.status === 'failed'
+    ? `:warning: Sales export to Google Cloud for ${$json.from_date} to ${$json.to_date} failed: ${$json.error}. Run it again with POST /webhook/ops/run/gcs-export {"from": "${$json.from_date}", "to": "${$json.to_date}"}.`
+    : `:warning: Sales export for ${$json.from_date} to ${$json.to_date} doesn't add up: files have ${$json.row_count} lines / $${$json.revenue_ex_gst}, the database has ${$json.db_row_count} / $${$json.db_revenue}.`)""",
+    [1540, 40])
+lg = log(w, "Log export", "gcs_export",
+         "$('Record the export').first().json.status === 'ok' ? 'info' : 'error'",
+         "`Export ${$('Record the export').first().json.from_date}..${$('Record the export').first().json.to_date}: `"
+         " + $('Record the export').first().json.status + ', ' + $('Record the export').first().json.row_count + ' lines'",
+         "String($('Record the export').first().json.id)",
+         "{ files: $('Record the export').first().json.files.length, error: $('Record the export').first().json.error }",
+         [1760, -100])
+done = code(w, "Export summary", """
+    const r = $('Record the export').first().json;
+    return [{ json: { ok: r.status === 'ok', export_id: r.id, status: r.status, target: r.target,
+      from: r.from_date, to: r.to_date, rows: r.row_count, revenue_ex_gst: Number(r.revenue_ex_gst),
+      db_rows: r.db_row_count, db_revenue: Number(r.db_revenue), error: r.error,
+      files: r.files.map((f) => f.name) } }];
+""", [1980, -100])
+w.link(sch, dates)
+w.link(rn, dates)
+w.link(dates, okd)
+w.link(okd, rows, 0)
+w.link(okd, nope, 1)
+w.chain(rows, up, rec, okx)
+w.link(okx, lg, 0)
+w.link(okx, warn, 1)
+w.chain(warn, lg, done)
+workflows.append(w)
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for f in os.listdir(OUT):

@@ -492,6 +492,91 @@ res = subprocess.run([sys.executable, "scripts/ai_eval.py"], cwd=pathlib.Path(__
 check("evaluation on all 20 labelled enquiries: 20 of 20 end in the right place, 7 of 8 AI mistakes caught",
       res.returncode == 0 and "20 of 20" in res.stdout and "7 of 8" in res.stdout, res.stdout[-600:] + res.stderr[-300:])
 
+# ---------------------------------------------------------------------------------
+print("\n10 Daily sales export to Google Cloud Storage (local emulator)")
+import base64, datetime, urllib.parse, zoneinfo
+GCS = "http://localhost:4443"
+syd_today = datetime.datetime.now(zoneinfo.ZoneInfo("Australia/Sydney")).date()
+yday = (syd_today - datetime.timedelta(days=1)).isoformat()
+week_start = (syd_today - datetime.timedelta(days=7)).isoformat()
+
+
+def export(body):
+    return http("POST", f"{N8N}/ops/run/gcs-export", body, OPS_KEY, timeout=120)[1]
+
+
+def gcs_objects(prefix="order_lines/"):
+    return http("GET", f"{GCS}/storage/v1/b/kivi-exports/o?prefix={urllib.parse.quote(prefix)}")[1].get("items", [])
+
+
+def gcs_download(name):
+    req = urllib.request.Request(f"{GCS}/storage/v1/b/kivi-exports/o/{urllib.parse.quote(name, safe='')}?alt=media")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+tokens_before = len(http("GET", f"{MOCK}/admin/gcp-tokens")[1])
+res = export({"from": week_start, "to": yday})
+db_rows, db_rev = sql(f"""SELECT count(*), coalesce(sum(ol.line_total), 0) FROM orders o JOIN order_lines ol ON ol.order_id = o.id
+    WHERE o.status <> 'cancelled' AND (o.order_date AT TIME ZONE 'Australia/Sydney')::date BETWEEN '{week_start}' AND '{yday}'""").split("|")
+check("a week's export matches the database (lines and revenue) and is recorded as ok",
+      res.get("status") == "ok" and res["rows"] == int(db_rows) and abs(res["revenue_ex_gst"] - float(db_rev)) < 0.005
+      and sql(f"SELECT status FROM export_runs WHERE id = {res.get('export_id', 0)}") == "ok", (res, db_rows, db_rev))
+check("it signed in to Google with the service-account key (signed JWT swapped for a token)",
+      len(http("GET", f"{MOCK}/admin/gcp-tokens")[1]) == tokens_before + 1)
+objs = {o["name"]: o for o in gcs_objects()}
+manifests = [n for n in res.get("files", []) if n.endswith("_manifest.json")]
+check("one folder per day, each with a manifest (7 days, empty days included)",
+      len(manifests) == 7 and all(n in objs for n in res.get("files", [])), (len(manifests), sorted(objs)[:4]))
+ok_files, total_rows, total_rev, leaks = True, 0, 0.0, []
+names = set(sql("SELECT string_agg(full_name || '|' || email, '|') FROM customers").split("|"))
+for n in [f for f in res.get("files", []) if f.endswith(".ndjson")]:
+    content = gcs_download(n)
+    rows = [json.loads(line) for line in content.decode().splitlines()]
+    man = json.loads(gcs_download(n.rsplit("/", 1)[0] + "/_manifest.json"))
+    md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
+    ok_files &= (md5 == objs[n]["md5Hash"] and man["rows"] == len(rows)
+                 and abs(man["revenue_ex_gst"] - sum(r["line_total"] for r in rows)) < 0.005)
+    total_rows += len(rows)
+    total_rev += sum(r["line_total"] for r in rows)
+    leaks += [w for w in names if w and w in content.decode()]
+check("files read back from the bucket: checksums, manifests and totals all agree",
+      ok_files and total_rows == int(db_rows) and abs(total_rev - float(db_rev)) < 0.005, (total_rows, total_rev))
+check("no customer names or emails leave the database", not leaks, leaks[:3])
+count_before = len(gcs_objects())
+res2 = export({"from": week_start, "to": yday})
+check("running the same week again replaces the files instead of doubling them",
+      res2.get("status") == "ok" and len(gcs_objects()) == count_before and res2["rows"] == res["rows"], res2)
+res = export({})
+check("a scheduled run exports yesterday (Sydney time)", res.get("from") == yday == res.get("to") and res.get("ok"), res)
+check("dates in the wrong order are refused with the reason",
+      "before" in (export({"from": yday, "to": week_start}).get("error") or ""))
+check("today can't be exported until it's over",
+      "isn't over yet" in (export({"from": syd_today.isoformat()}).get("error") or ""))
+check("more than 31 days in one run is refused",
+      "31 days at most" in (export({"from": (syd_today - datetime.timedelta(days=40)).isoformat(), "to": yday}).get("error") or ""))
+status, body = http("POST", f"{MOCK}/gcp/token", raw=b"grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b.c",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+check("the token endpoint refuses a badly signed JWT, as Google does", status == 400 and body.get("error") == "invalid_grant", body)
+
+subprocess.run(["docker", "compose", "stop", "fake-gcs"], capture_output=True, cwd=ROOT)
+res = export({"from": yday})
+alert = chat_messages()[-1]["text"] if chat_messages() else ""
+check("storage down: the run is recorded as failed and the team is told how to re-run it",
+      res.get("status") == "failed" and "fake-gcs" in (res.get("error") or "")
+      and "failed" in alert and "gcs-export" in alert, (res, alert[:200]))
+subprocess.run(["docker", "compose", "start", "fake-gcs"], capture_output=True, cwd=ROOT)
+def make_bucket():
+    try:  # the emulator keeps buckets in memory, so a restart loses it (a real bucket stays)
+        return http("POST", f"{GCS}/storage/v1/b", {"name": "kivi-exports"}, timeout=5)[0] in (200, 409)
+    except OSError:
+        return False
+
+
+wait_for(make_bucket, 30)
+res = export({"from": yday})
+check("after storage comes back, re-running the day works", res.get("status") == "ok", res)
+
 print(f"\n{passed} passed, {len(failed)} failed")
 if failed:
     print("Failed:\n  - " + "\n  - ".join(failed))

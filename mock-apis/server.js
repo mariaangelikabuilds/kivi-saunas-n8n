@@ -57,6 +57,7 @@ function emptyState() {
     chat: [],                  // messages posted to the chat webhook
     crm: { Contacts: [], Products: [], Sales_Orders: [], Leads: [] },
     llmCalls: [],              // what the AI was asked (model, prompt size), for tests
+    gcpTokens: [],             // Google access tokens handed out, for tests
     books: {
       taxes: [{ tax_id: '700000000000001', tax_name: 'GST', tax_percentage: 10, tax_type: 'tax' }],
       contacts: [], items: [], invoices: [], customerpayments: [],
@@ -450,6 +451,37 @@ async function handle(req, res) {
   }
   if (p === '/admin/llm-calls' && req.method === 'GET') return send(res, 200, state.llmCalls);
 
+  // --- Google OAuth token endpoint (mock) ---
+  // Same contract as https://oauth2.googleapis.com/token for a service account: the caller
+  // sends a JWT signed (RS256) with the service account's private key. This mock checks the
+  // signature against the local key in gcp/local-service-account.json and the claims, so a
+  // wrong signature, audience, scope or lifetime is refused just as Google refuses it.
+  if (p === '/gcp/token' && req.method === 'POST') {
+    const bad = (d) => send(res, 400, { error: 'invalid_grant', error_description: d });
+    if (body.grant_type !== 'urn:ietf:params:oauth:grant-type:jwt-bearer') return send(res, 400, { error: 'unsupported_grant_type' });
+    const parts = String(body.assertion || '').split('.');
+    if (parts.length !== 3) return bad('Invalid JWT: Token must be a short-lived token and in a reasonable timeframe');
+    let key;
+    try { key = JSON.parse(fs.readFileSync(process.env.GCP_SA_KEY_FILE || '/gcp/local-service-account.json', 'utf8')); }
+    catch (e) { return send(res, 500, { error: 'internal_failure', error_description: 'local service account key missing (run scripts/setup.sh)' }); }
+    const ok = crypto.createVerify('RSA-SHA256').update(`${parts[0]}.${parts[1]}`)
+      .verify(crypto.createPublicKey(key.private_key), Buffer.from(parts[2], 'base64url'));
+    if (!ok) return bad('Invalid JWT Signature.');
+    let claims;
+    try { claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString()); } catch (e) { return bad('Invalid JWT payload'); }
+    const now = Math.floor(Date.now() / 1000);
+    if (claims.iss !== key.client_email) return bad('Invalid issuer');
+    if (claims.aud !== (process.env.GCP_TOKEN_AUD || 'http://mock-apis:8080/gcp/token')) return bad('Invalid audience');
+    if (!/devstorage|cloud-platform/.test(claims.scope || '')) return bad('Invalid scope');
+    if (!(claims.exp > now && claims.iat <= now + 60 && claims.exp - claims.iat <= 3600)) {
+      return bad('Invalid JWT: Token must be a short-lived token (60 minutes) and in a reasonable timeframe.');
+    }
+    const token = 'ya29.mock-' + crypto.randomBytes(16).toString('hex');
+    state.gcpTokens.push({ at: new Date().toISOString(), iss: claims.iss, scope: claims.scope });
+    return send(res, 200, { access_token: token, expires_in: 3599, token_type: 'Bearer' });
+  }
+  if (p === '/admin/gcp-tokens' && req.method === 'GET') return send(res, 200, state.gcpTokens);
+
   // --- Chat incoming webhook (stands in for Slack / Zoho Cliq) ---
   if (p === '/chat/webhook' && req.method === 'POST') {
     if (!body.text) return send(res, 400, { ok: false, error: 'no_text' });
@@ -467,7 +499,7 @@ async function handle(req, res) {
   }
   // Empty CRM and Books, to test scripts/zoho_bootstrap.py from scratch
   if (p === '/admin/empty-zoho' && req.method === 'POST') {
-    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat, llmCalls: state.llmCalls };
+    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat, llmCalls: state.llmCalls, gcpTokens: state.gcpTokens };
     state = { ...emptyState(), ...keep };
     return send(res, 200, { ok: true });
   }

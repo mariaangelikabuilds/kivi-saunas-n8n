@@ -4,3 +4,5 @@ __pycache__/
 .env.zoho
 .env
 .env.ai
+.env.gcp
+gcp/*.json

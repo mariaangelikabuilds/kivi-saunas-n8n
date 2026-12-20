@@ -277,13 +277,15 @@ CREATE TABLE bank_matches (
 -- ---------- Google Cloud export (workflow 10) ----------
 CREATE TABLE export_runs (
     id              serial PRIMARY KEY,
-    target          text NOT NULL,            -- e.g. gs://bucket/order_lines
+    target          text NOT NULL,            -- e.g. gs://kivi-exports/order_lines
     from_date       date NOT NULL,
     to_date         date NOT NULL,
-    files           jsonb NOT NULL,           -- one entry per partition file: name, rows, md5
-    row_count       int NOT NULL,
-    revenue_ex_gst  numeric(14,2) NOT NULL,
-    bigquery_job_id text,
-    status          text NOT NULL,
+    files           jsonb NOT NULL,           -- one entry per file written: name, rows, md5, revenue
+    row_count       int NOT NULL,             -- rows the export wrote
+    revenue_ex_gst  numeric(14,2) NOT NULL,   -- revenue in the files
+    db_row_count    int,                      -- what the database says for the same dates
+    db_revenue      numeric(14,2),
+    status          text NOT NULL CHECK (status IN ('ok', 'mismatch', 'failed')),
+    error           text,
     created_at      timestamptz NOT NULL DEFAULT now()
 );
