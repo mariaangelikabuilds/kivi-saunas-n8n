@@ -59,7 +59,7 @@ function emptyState() {
     llmCalls: [],              // what the AI was asked (model, prompt size), for tests
     books: {
       taxes: [{ tax_id: '700000000000001', tax_name: 'GST', tax_percentage: 10, tax_type: 'tax' }],
-      contacts: [], items: [], invoices: [],
+      contacts: [], items: [], invoices: [], customerpayments: [],
     },
     nextInvoice: 1,
   };
@@ -343,6 +343,51 @@ async function handle(req, res) {
       return send(res, 201, { code: 0, message: 'The contact has been added.', contact });
     }
   }
+  // one invoice, and marking it sent (Books won't take a payment against a draft invoice)
+  let mb = p.match(/^\/books\/v3\/invoices\/(\d+)(\/status\/sent)?$/);
+  if (mb) {
+    if (!booksAuth(req, res, url)) return;
+    const inv = state.books.invoices.find((i) => i.invoice_id === mb[1]);
+    if (!inv) return send(res, 404, { code: 1002, message: 'Invoice does not exist.' });
+    if (mb[2] && req.method === 'POST') {
+      if (inv.status === 'draft') inv.status = 'sent';
+      return send(res, 200, { code: 0, message: 'Invoice status has been changed to Sent.' });
+    }
+    if (req.method === 'GET') return send(res, 200, { code: 0, message: 'success', invoice: inv });
+  }
+  if (p === '/books/v3/customerpayments') {
+    if (!booksAuth(req, res, url)) return;
+    if (req.method === 'GET') return send(res, 200, booksPage(state.books.customerpayments, url, 'customerpayments'));
+    if (req.method === 'POST') {
+      if (config.booksPaymentOutage) return send(res, 503, { code: 503, message: 'Service temporarily unavailable' });
+      const customer = state.books.contacts.find((c) => c.contact_id === body.customer_id);
+      if (!customer) return send(res, 400, { code: 4, message: 'Invalid value passed for customer_id' });
+      const amount = Number(body.amount);
+      if (!(amount > 0)) return send(res, 400, { code: 4, message: 'Invalid value passed for amount' });
+      const applied = body.invoices || [];
+      let total = 0;
+      for (const a of applied) {
+        const inv = state.books.invoices.find((i) => i.invoice_id === a.invoice_id);
+        if (!inv) return send(res, 400, { code: 1002, message: `Invoice does not exist: ${a.invoice_id}` });
+        if (inv.customer_id !== body.customer_id) return send(res, 400, { code: 24016, message: 'The invoice does not belong to this customer.' });
+        if (inv.status === 'draft') return send(res, 400, { code: 24017, message: 'Payments cannot be recorded for draft invoices.' });
+        if (Number(a.amount_applied) > inv.balance + 0.001) return send(res, 400, { code: 24018, message: `Amount applied is more than the balance due for ${inv.invoice_number}.` });
+        total = round2(total + Number(a.amount_applied));
+      }
+      if (total > amount + 0.001) return send(res, 400, { code: 24019, message: 'Amount applied to invoices is more than the payment amount.' });
+      for (const a of applied) {
+        const inv = state.books.invoices.find((i) => i.invoice_id === a.invoice_id);
+        inv.balance = round2(inv.balance - Number(a.amount_applied));
+        inv.status = inv.balance <= 0 ? 'paid' : 'partially_paid';
+      }
+      const payment = { payment_id: newId('46449000050'), payment_number: String(state.books.customerpayments.length + 1),
+        customer_id: body.customer_id, customer_name: customer.contact_name, payment_mode: body.payment_mode || 'banktransfer',
+        amount, unused_amount: round2(amount - total), date: body.date, reference_number: body.reference_number || '',
+        description: body.description || '', invoices: applied.map((a) => ({ invoice_id: a.invoice_id, amount_applied: Number(a.amount_applied) })) };
+      state.books.customerpayments.push(payment);
+      return send(res, 201, { code: 0, message: 'The payment has been created.', payment });
+    }
+  }
   if (p === '/books/v3/invoices') {
     if (!booksAuth(req, res, url)) return;
     if (req.method === 'GET') {
@@ -417,7 +462,7 @@ async function handle(req, res) {
   if (p === '/admin/config' && req.method === 'POST') { Object.assign(config, body); return send(res, 200, config); }
   if (p === '/admin/reset' && req.method === 'POST') {
     resetState();
-    Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false, llmOverloaded: 0 });
+    Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false, llmOverloaded: 0, booksPaymentOutage: false });
     return send(res, 200, { ok: true });
   }
   // Empty CRM and Books, to test scripts/zoho_bootstrap.py from scratch
@@ -428,7 +473,7 @@ async function handle(req, res) {
   }
   if (p === '/admin/zoho' && req.method === 'GET') {
     return send(res, 200, { crm: Object.fromEntries(Object.entries(state.crm).map(([k, v]) => [k, v.length])),
-                            books: { contacts: state.books.contacts.length, items: state.books.items.length, invoices: state.books.invoices.length } });
+                            books: { contacts: state.books.contacts.length, items: state.books.items.length, invoices: state.books.invoices.length, customerpayments: state.books.customerpayments.length } });
   }
   if (p === '/admin/requests' && req.method === 'GET') return send(res, 200, state.requests);
   if (p === '/admin/expire-tokens' && req.method === 'POST') { state.tokens.clear(); return send(res, 200, { ok: true }); }

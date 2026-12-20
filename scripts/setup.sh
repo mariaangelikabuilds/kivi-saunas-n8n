@@ -30,7 +30,8 @@ n8n import:workflow --separate --input=/workflows
 
 echo "==> Publishing (activating) workflows"
 for id in kivi00errorhndlr kivi90zohotoken0 kivi01orderintke kivi02crmsync000 kivi03booksinvce \
-          kivi04lowstockpo kivi05tickets000 kivi06datachecks kivi07opsstatus0 kivi08aienquiry0; do
+          kivi04lowstockpo kivi05tickets000 kivi06datachecks kivi07opsstatus0 kivi08aienquiry0 \
+          kivi09bankrecon0; do
   n8n publish:workflow --id="$id" | tail -1
 done
 

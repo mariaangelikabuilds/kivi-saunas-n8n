@@ -1337,6 +1337,178 @@ w.link(isnew, dup, 1)
 w.chain(acc, cat, ask, chk, tok, lead, rec, msg, post, lg)
 workflows.append(w)
 
+# =====================================================================================
+# 09 Bank reconciliation
+# =====================================================================================
+w = WF("kivi09bankrecon0", "09 Bank reconciliation", """
+## 09 Bank reconciliation  (POST /webhook/finance/bank-feed, CSV from the bank)
+Finance downloads the business account's statement and today ticks deposits off against
+invoices by hand. This does the certain ones and explains the rest.
+
+1. Parses the bank's CSV (dd/mm/yyyy dates, "1,234.50" amounts, quoted descriptions) and
+   rejects broken lines with the reason.
+2. Loads the lines into Postgres; a line already loaded is skipped (hash), so the same
+   statement can be sent twice.
+3. Matches in SQL (`kivi_reconcile_bank()`): invoice or order number + exact amount, one
+   transfer paying several invoices, or no reference but the exact amount and the customer's
+   surname. Anything uncertain (short payment, paid twice, several possible invoices, no match)
+   goes to review with the reason. Money-out lines are ignored.
+4. Records each match as a customer payment in **Zoho Books** (marks the invoice sent first,
+   checks the balance in Books so a payment is never recorded twice), then in Postgres.
+5. Tells finance in chat what was recorded and what needs a look.
+""")
+t = webhook(w, "Bank statement", "finance/bank-feed", [0, 0], auth=OPS_KEY, hook_id="5d0c2f4e-09aa-4b7e-9c11-000000000009")
+parse = code(w, "Parse bank CSV", r"""
+    // Australian bank exports: Date (dd/mm/yyyy), Description, Amount (+ in, - out), optional
+    // Reference. Some banks split Amount into Debit/Credit; both are handled.
+    const crypto = require('crypto');
+    const raw = String(($json.body || {}).csv || '').replace(/^\uFEFF/, '');
+    const rows = [];
+    // CSV with quoted fields ("SMITH, J" and "1,234.50" contain commas)
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const cells = []; let cur = '', q = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (q) { if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch; }
+        else if (ch === '"') q = true; else if (ch === ',') { cells.push(cur); cur = ''; } else cur += ch;
+      }
+      cells.push(cur);
+      rows.push(cells.map((c) => c.trim()));
+    }
+    if (!rows.length) return [{ json: { ok: false, error: 'empty statement: send {"csv": "..."}' } }];
+    const head = rows[0].map((h) => h.toLowerCase());
+    const col = (...names) => head.findIndex((h) => names.includes(h));
+    const iDate = col('date', 'transaction date'), iDesc = col('description', 'narrative', 'details'),
+          iAmt = col('amount'), iDebit = col('debit'), iCredit = col('credit'), iRef = col('reference', 'ref');
+    if (iDate < 0 || iDesc < 0 || (iAmt < 0 && iCredit < 0)) {
+      return [{ json: { ok: false, error: `unrecognised header: ${rows[0].join(', ')} (need Date, Description, Amount)` } }];
+    }
+    const num = (s) => {
+      if (!s) return 0;
+      const neg = /^\(.*\)$/.test(s) || s.startsWith('-');
+      const n = Number(s.replace(/[()$,\s-]/g, ''));
+      return Number.isFinite(n) ? (neg ? -n : n) : NaN;
+    };
+    const lines = [], rejected = [], seen = {};
+    rows.slice(1).forEach((r, idx) => {
+      const lineNo = idx + 2;
+      const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(r[iDate] || '');
+      const d = m ? DateTime.fromObject({ year: +m[3], month: +m[2], day: +m[1] }) : DateTime.fromISO(r[iDate] || '');
+      if (!d.isValid) { rejected.push({ line: lineNo, reason: `bad date "${r[iDate]}"` }); return; }
+      const amount = iAmt >= 0 ? num(r[iAmt]) : num(r[iCredit]) - num(r[iDebit]);
+      if (Number.isNaN(amount)) { rejected.push({ line: lineNo, reason: `bad amount "${r[iAmt]}"` }); return; }
+      const description = (r[iDesc] || '').replace(/\s+/g, ' ');
+      const bank_ref = iRef >= 0 ? (r[iRef] || '') : '';
+      // two identical lines on one statement are both real: count them into the hash
+      const key = [d.toISODate(), description, amount.toFixed(2), bank_ref].join('|');
+      seen[key] = (seen[key] || 0) + 1;
+      lines.push({ line_hash: crypto.createHash('sha256').update(`${key}|${seen[key]}`).digest('hex'),
+                   statement_date: d.toISODate(), description, amount: Math.round(amount * 100) / 100, bank_ref });
+    });
+    return [{ json: { ok: true, lines, rejected } }];
+""", [220, 0])
+okp = iff(w, "Readable?", "$json.ok", [440, 0])
+bad = respond(w, "Reject statement", "{ error: $json.error }", [660, 140], "400")
+load = sql(w, "Load statement lines", "SELECT * FROM kivi_load_bank_lines($1::jsonb)", [660, -100],
+           "[JSON.stringify($json.lines)]")
+match = sql(w, "Match payments to invoices", "SELECT * FROM kivi_reconcile_bank()", [880, -100], alwaysOutputData=True)
+tok = get_token(w, "Get Zoho token", [1100, -100])
+pay = code(w, "Record payments in Zoho Books", r"""
+    // One Books customer payment per bank line (a line paying two invoices applies to both).
+    // Before paying: read each invoice in Books. If its balance is already lower than what we
+    // would apply, an earlier run (or a person) recorded it: stop and send to review rather
+    // than pay twice. Books won't take a payment on a draft invoice, so it's marked sent first.
+    const helpers = this.helpers;
+    const token = $('Get Zoho token').first().json.access_token;
+    const org = $env.ZOHO_BOOKS_ORG_ID;
+    const base = `${$env.ZOHO_API_URL}/books/v3`;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    async function books(method, path, { qs = {}, body } = {}) {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const res = await helpers.httpRequest({ method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,
+          headers: { Authorization: `Zoho-oauthtoken ${token}` }, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000 });
+        if ((res.statusCode === 429 || res.statusCode >= 500) && attempt < 4) { await sleep(1000 * attempt); continue; }
+        if (res.statusCode >= 200 && res.statusCode < 300 && res.body && res.body.code === 0) return res.body;
+        throw new Error(`HTTP ${res.statusCode}: ${(res.body && res.body.message) || JSON.stringify(res.body).slice(0, 200)}`);
+      }
+    }
+    const matches = $('Match payments to invoices').all().map((i) => i.json).filter((m) => m.bank_txn_id);
+    const byLine = {};
+    for (const m of matches) (byLine[m.bank_txn_id] = byLine[m.bank_txn_id] || []).push(m);
+    const out = [];
+    for (const [id, ms] of Object.entries(byLine)) {
+      const first = ms[0];
+      const reference = first.bank_ref || `BANK-${id}`;
+      try {
+        const invs = [];
+        for (const m of ms) {
+          const inv = (await books('GET', `/invoices/${m.books_invoice_id}`)).invoice;
+          if (inv.balance + 0.001 < Number(m.amount_applied)) {
+            throw new Error(`${inv.invoice_number} has only $${inv.balance} left to pay in Books (already recorded?)`);
+          }
+          invs.push(inv);
+        }
+        const customers = [...new Set(invs.map((i) => i.customer_id))];
+        if (customers.length > 1) throw new Error('the invoices belong to different customers in Books');
+        for (const inv of invs) if (inv.status === 'draft') await books('POST', `/invoices/${inv.invoice_id}/status/sent`);
+        const payment = (await books('POST', '/customerpayments', { body: {
+          customer_id: customers[0], payment_mode: 'banktransfer', amount: Number(first.payment_amount),
+          date: first.statement_date.slice(0, 10), reference_number: reference,
+          description: `Bank: ${first.description}`,
+          invoices: ms.map((m) => ({ invoice_id: m.books_invoice_id, amount_applied: Number(m.amount_applied) })),
+        } })).payment;
+        out.push({ bank_txn_id: Number(id), outcome: 'recorded', books_payment_id: payment.payment_id, reference,
+                   statement_date: first.statement_date.slice(0, 10), amount: Number(first.payment_amount),
+                   invoices: ms.map((m) => m.invoice_number) });
+      } catch (e) {
+        out.push({ bank_txn_id: Number(id), outcome: 'refused', error: e.message, invoices: ms.map((m) => m.invoice_number) });
+      }
+    }
+    return [{ json: { results: out } }];
+""", [1320, -100])
+save = sql(w, "Save payments", "SELECT * FROM kivi_record_bank_payments($1::jsonb)", [1540, -100],
+           "[JSON.stringify($json.results)]")
+summ = sql(w, "Statement summary", """
+    SELECT status, count(*) AS lines, sum(amount) AS amount,
+           json_agg(json_build_object('date', to_char(statement_date, 'DD/MM'), 'description', description,
+                                      'amount', amount, 'reason', review_reason) ORDER BY statement_date, id)
+             FILTER (WHERE status = 'needs_review') AS review
+    FROM bank_transactions
+    WHERE loaded_at > now() - interval '1 hour' OR status = 'needs_review'
+    GROUP BY status
+""", [1760, -100], alwaysOutputData=True)
+msg = code(w, "Write the summary", """
+    const by = Object.fromEntries($input.all().map((i) => [i.json.status, i.json]));
+    const loaded = $('Load statement lines').first().json;
+    const saved = $('Save payments').first().json;
+    const pay = $('Record payments in Zoho Books').first().json.results;
+    const rejected = $('Parse bank CSV').first().json.rejected;
+    const review = (by.needs_review && by.needs_review.review) || [];
+    const money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const parts = [
+      `Bank statement: ${loaded.loaded} new line(s)${loaded.skipped ? `, ${loaded.skipped} already loaded` : ''}.`,
+      `Recorded ${saved.recorded} payment(s) in Zoho Books (${money(saved.amount_recorded)}).`,
+    ];
+    if (review.length) parts.push(`${review.length} need a look:\\n` + review.map((r) => `- ${r.date} ${r.description} ${money(r.amount)}: ${r.reason}`).join('\\n'));
+    if (rejected.length) parts.push(`Couldn't read ${rejected.length} line(s): ` + rejected.map((r) => `line ${r.line} (${r.reason})`).join(', '));
+    return [{ json: { text: parts.join('\\n'), loaded: loaded.loaded, skipped: loaded.skipped, recorded: saved.recorded,
+                      refused: saved.refused, amount_recorded: Number(saved.amount_recorded), payments: pay,
+                      needs_review: review, rejected } }];
+""", [1980, -100])
+post = chat(w, "Tell finance", "$json.text", [2200, -100])
+lg = log(w, "Log reconciliation", "bank_reconciliation",
+         "$('Write the summary').first().json.refused ? 'warn' : 'info'",
+         "$('Write the summary').first().json.text", "null",
+         "{ recorded: $('Write the summary').first().json.recorded, refused: $('Write the summary').first().json.refused, "
+         "needs_review: $('Write the summary').first().json.needs_review.length }", [2420, -100])
+done = respond(w, "Reply with summary", "$('Write the summary').first().json", [2640, -100])
+w.chain(t, parse, okp)
+w.link(okp, load, 0)
+w.link(okp, bad, 1)
+w.chain(load, match, tok, pay, save, summ, msg, post, lg, done)
+workflows.append(w)
+
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)

@@ -1,0 +1,466 @@
+{
+  "id": "kivi09bankrecon0",
+  "name": "09 Bank reconciliation",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi09bankrecon0-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 09 Bank reconciliation  (POST /webhook/finance/bank-feed, CSV from the bank)\nFinance downloads the business account's statement and today ticks deposits off against\ninvoices by hand. This does the certain ones and explains the rest.\n\n1. Parses the bank's CSV (dd/mm/yyyy dates, \"1,234.50\" amounts, quoted descriptions) and\n   rejects broken lines with the reason.\n2. Loads the lines into Postgres; a line already loaded is skipped (hash), so the same\n   statement can be sent twice.\n3. Matches in SQL (`kivi_reconcile_bank()`): invoice or order number + exact amount, one\n   transfer paying several invoices, or no reference but the exact amount and the customer's\n   surname. Anything uncertain (short payment, paid twice, several possible invoices, no match)\n   goes to review with the reason. Money-out lines are ignored.\n4. Records each match as a customer payment in **Zoho Books** (marks the invoice sent first,\n   checks the balance in Books so a payment is never recorded twice), then in Postgres.\n5. Tells finance in chat what was recorded and what needs a look.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n02",
+      "name": "Bank statement",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "finance/bank-feed",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "5d0c2f4e-09aa-4b7e-9c11-000000000009"
+    },
+    {
+      "id": "kivi09bankrecon0-n03",
+      "name": "Parse bank CSV",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Australian bank exports: Date (dd/mm/yyyy), Description, Amount (+ in, - out), optional\n// Reference. Some banks split Amount into Debit/Credit; both are handled.\nconst crypto = require('crypto');\nconst raw = String(($json.body || {}).csv || '').replace(/^\\uFEFF/, '');\nconst rows = [];\n// CSV with quoted fields (\"SMITH, J\" and \"1,234.50\" contain commas)\nfor (const line of raw.split(/\\r?\\n/)) {\n  if (!line.trim()) continue;\n  const cells = []; let cur = '', q = false;\n  for (let i = 0; i < line.length; i++) {\n    const ch = line[i];\n    if (q) { if (ch === '\"' && line[i + 1] === '\"') { cur += '\"'; i++; } else if (ch === '\"') q = false; else cur += ch; }\n    else if (ch === '\"') q = true; else if (ch === ',') { cells.push(cur); cur = ''; } else cur += ch;\n  }\n  cells.push(cur);\n  rows.push(cells.map((c) => c.trim()));\n}\nif (!rows.length) return [{ json: { ok: false, error: 'empty statement: send {\"csv\": \"...\"}' } }];\nconst head = rows[0].map((h) => h.toLowerCase());\nconst col = (...names) => head.findIndex((h) => names.includes(h));\nconst iDate = col('date', 'transaction date'), iDesc = col('description', 'narrative', 'details'),\n      iAmt = col('amount'), iDebit = col('debit'), iCredit = col('credit'), iRef = col('reference', 'ref');\nif (iDate < 0 || iDesc < 0 || (iAmt < 0 && iCredit < 0)) {\n  return [{ json: { ok: false, error: `unrecognised header: ${rows[0].join(', ')} (need Date, Description, Amount)` } }];\n}\nconst num = (s) => {\n  if (!s) return 0;\n  const neg = /^\\(.*\\)$/.test(s) || s.startsWith('-');\n  const n = Number(s.replace(/[()$,\\s-]/g, ''));\n  return Number.isFinite(n) ? (neg ? -n : n) : NaN;\n};\nconst lines = [], rejected = [], seen = {};\nrows.slice(1).forEach((r, idx) => {\n  const lineNo = idx + 2;\n  const m = /^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/.exec(r[iDate] || '');\n  const d = m ? DateTime.fromObject({ year: +m[3], month: +m[2], day: +m[1] }) : DateTime.fromISO(r[iDate] || '');\n  if (!d.isValid) { rejected.push({ line: lineNo, reason: `bad date \"${r[iDate]}\"` }); return; }\n  const amount = iAmt >= 0 ? num(r[iAmt]) : num(r[iCredit]) - num(r[iDebit]);\n  if (Number.isNaN(amount)) { rejected.push({ line: lineNo, reason: `bad amount \"${r[iAmt]}\"` }); return; }\n  const description = (r[iDesc] || '').replace(/\\s+/g, ' ');\n  const bank_ref = iRef >= 0 ? (r[iRef] || '') : '';\n  // two identical lines on one statement are both real: count them into the hash\n  const key = [d.toISODate(), description, amount.toFixed(2), bank_ref].join('|');\n  seen[key] = (seen[key] || 0) + 1;\n  lines.push({ line_hash: crypto.createHash('sha256').update(`${key}|${seen[key]}`).digest('hex'),\n               statement_date: d.toISODate(), description, amount: Math.round(amount * 100) / 100, bank_ref });\n});\nreturn [{ json: { ok: true, lines, rejected } }];\n"
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n04",
+      "name": "Readable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Readable?-c1",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n05",
+      "name": "Reject statement",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        140
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ 400 }}"
+        }
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n06",
+      "name": "Load statement lines",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_load_bank_lines($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.lines)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n07",
+      "name": "Match payments to invoices",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_reconcile_bank()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi09bankrecon0-n08",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n09",
+      "name": "Record payments in Zoho Books",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// One Books customer payment per bank line (a line paying two invoices applies to both).\n// Before paying: read each invoice in Books. If its balance is already lower than what we\n// would apply, an earlier run (or a person) recorded it: stop and send to review rather\n// than pay twice. Books won't take a payment on a draft invoice, so it's marked sent first.\nconst helpers = this.helpers;\nconst token = $('Get Zoho token').first().json.access_token;\nconst org = $env.ZOHO_BOOKS_ORG_ID;\nconst base = `${$env.ZOHO_API_URL}/books/v3`;\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nasync function books(method, path, { qs = {}, body } = {}) {\n  for (let attempt = 1; attempt <= 4; attempt++) {\n    const res = await helpers.httpRequest({ method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,\n      headers: { Authorization: `Zoho-oauthtoken ${token}` }, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000 });\n    if ((res.statusCode === 429 || res.statusCode >= 500) && attempt < 4) { await sleep(1000 * attempt); continue; }\n    if (res.statusCode >= 200 && res.statusCode < 300 && res.body && res.body.code === 0) return res.body;\n    throw new Error(`HTTP ${res.statusCode}: ${(res.body && res.body.message) || JSON.stringify(res.body).slice(0, 200)}`);\n  }\n}\nconst matches = $('Match payments to invoices').all().map((i) => i.json).filter((m) => m.bank_txn_id);\nconst byLine = {};\nfor (const m of matches) (byLine[m.bank_txn_id] = byLine[m.bank_txn_id] || []).push(m);\nconst out = [];\nfor (const [id, ms] of Object.entries(byLine)) {\n  const first = ms[0];\n  const reference = first.bank_ref || `BANK-${id}`;\n  try {\n    const invs = [];\n    for (const m of ms) {\n      const inv = (await books('GET', `/invoices/${m.books_invoice_id}`)).invoice;\n      if (inv.balance + 0.001 < Number(m.amount_applied)) {\n        throw new Error(`${inv.invoice_number} has only $${inv.balance} left to pay in Books (already recorded?)`);\n      }\n      invs.push(inv);\n    }\n    const customers = [...new Set(invs.map((i) => i.customer_id))];\n    if (customers.length > 1) throw new Error('the invoices belong to different customers in Books');\n    for (const inv of invs) if (inv.status === 'draft') await books('POST', `/invoices/${inv.invoice_id}/status/sent`);\n    const payment = (await books('POST', '/customerpayments', { body: {\n      customer_id: customers[0], payment_mode: 'banktransfer', amount: Number(first.payment_amount),\n      date: first.statement_date.slice(0, 10), reference_number: reference,\n      description: `Bank: ${first.description}`,\n      invoices: ms.map((m) => ({ invoice_id: m.books_invoice_id, amount_applied: Number(m.amount_applied) })),\n    } })).payment;\n    out.push({ bank_txn_id: Number(id), outcome: 'recorded', books_payment_id: payment.payment_id, reference,\n               statement_date: first.statement_date.slice(0, 10), amount: Number(first.payment_amount),\n               invoices: ms.map((m) => m.invoice_number) });\n  } catch (e) {\n    out.push({ bank_txn_id: Number(id), outcome: 'refused', error: e.message, invoices: ms.map((m) => m.invoice_number) });\n  }\n}\nreturn [{ json: { results: out } }];\n"
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n10",
+      "name": "Save payments",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_record_bank_payments($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.results)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n11",
+      "name": "Statement summary",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT status, count(*) AS lines, sum(amount) AS amount,\n       json_agg(json_build_object('date', to_char(statement_date, 'DD/MM'), 'description', description,\n                                  'amount', amount, 'reason', review_reason) ORDER BY statement_date, id)\n         FILTER (WHERE status = 'needs_review') AS review\nFROM bank_transactions\nWHERE loaded_at > now() - interval '1 hour' OR status = 'needs_review'\nGROUP BY status",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi09bankrecon0-n12",
+      "name": "Write the summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const by = Object.fromEntries($input.all().map((i) => [i.json.status, i.json]));\nconst loaded = $('Load statement lines').first().json;\nconst saved = $('Save payments').first().json;\nconst pay = $('Record payments in Zoho Books').first().json.results;\nconst rejected = $('Parse bank CSV').first().json.rejected;\nconst review = (by.needs_review && by.needs_review.review) || [];\nconst money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\nconst parts = [\n  `Bank statement: ${loaded.loaded} new line(s)${loaded.skipped ? `, ${loaded.skipped} already loaded` : ''}.`,\n  `Recorded ${saved.recorded} payment(s) in Zoho Books (${money(saved.amount_recorded)}).`,\n];\nif (review.length) parts.push(`${review.length} need a look:\\n` + review.map((r) => `- ${r.date} ${r.description} ${money(r.amount)}: ${r.reason}`).join('\\n'));\nif (rejected.length) parts.push(`Couldn't read ${rejected.length} line(s): ` + rejected.map((r) => `line ${r.line} (${r.reason})`).join(', '));\nreturn [{ json: { text: parts.join('\\n'), loaded: loaded.loaded, skipped: loaded.skipped, recorded: saved.recorded,\n                  refused: saved.refused, amount_recorded: Number(saved.amount_recorded), payments: pay,\n                  needs_review: review, rejected } }];\n"
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n13",
+      "name": "Tell finance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.text }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi09bankrecon0-n14",
+      "name": "Log reconciliation",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2420,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['09 Bank reconciliation', $execution.id, 'bank_reconciliation', $('Write the summary').first().json.refused ? 'warn' : 'info', $('Write the summary').first().json.text, null, JSON.stringify({ recorded: $('Write the summary').first().json.recorded, refused: $('Write the summary').first().json.refused, needs_review: $('Write the summary').first().json.needs_review.length })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi09bankrecon0-n15",
+      "name": "Reply with summary",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2640,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($('Write the summary').first().json) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Bank statement": {
+      "main": [
+        [
+          {
+            "node": "Parse bank CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse bank CSV": {
+      "main": [
+        [
+          {
+            "node": "Readable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Readable?": {
+      "main": [
+        [
+          {
+            "node": "Load statement lines",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject statement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load statement lines": {
+      "main": [
+        [
+          {
+            "node": "Match payments to invoices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Match payments to invoices": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Record payments in Zoho Books",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record payments in Zoho Books": {
+      "main": [
+        [
+          {
+            "node": "Save payments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save payments": {
+      "main": [
+        [
+          {
+            "node": "Statement summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Statement summary": {
+      "main": [
+        [
+          {
+            "node": "Write the summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write the summary": {
+      "main": [
+        [
+          {
+            "node": "Tell finance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell finance": {
+      "main": [
+        [
+          {
+            "node": "Log reconciliation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log reconciliation": {
+      "main": [
+        [
+          {
+            "node": "Reply with summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

@@ -357,3 +357,177 @@ BEGIN
     FROM (SELECT 1) one LEFT JOIN quotes q ON q.enquiry_id = v_enquiry.id;
 END;
 $$;
+
+-- =====================================================================================
+-- Bank reconciliation (workflow 09)
+-- =====================================================================================
+
+-- What is still owed on an invoice: total, less payments recorded, less bank lines already
+-- matched to it that are waiting to be recorded in Zoho Books.
+CREATE OR REPLACE FUNCTION kivi_invoice_outstanding(p_invoice int) RETURNS numeric
+LANGUAGE sql STABLE AS $$
+    SELECT i.total
+           - coalesce((SELECT sum(amount) FROM payments WHERE invoice_id = i.id), 0)
+           - coalesce((SELECT sum(amount) FROM bank_matches WHERE invoice_id = i.id AND payment_id IS NULL), 0)
+    FROM invoices i WHERE i.id = p_invoice;
+$$;
+
+-- Upper-case words only, so "Hughes," "HUGHES" and "L. Hughes" compare equal.
+CREATE OR REPLACE FUNCTION kivi_words(p text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT ' ' || trim(regexp_replace(upper(coalesce(p, '')), '[^A-Z0-9-]+', ' ', 'g')) || ' ';
+$$;
+
+-- Load parsed statement lines. The same line loaded twice (same hash) is skipped.
+CREATE OR REPLACE FUNCTION kivi_load_bank_lines(p jsonb) RETURNS TABLE (loaded int, skipped int)
+LANGUAGE plpgsql AS $$
+DECLARE v_loaded int;
+BEGIN
+    INSERT INTO bank_transactions (line_hash, statement_date, description, amount, bank_ref)
+    SELECT line_hash, statement_date, description, amount, nullif(bank_ref, '')
+    FROM jsonb_to_recordset(p) AS x(line_hash text, statement_date date, description text, amount numeric, bank_ref text)
+    ON CONFLICT (line_hash) DO NOTHING;
+    GET DIAGNOSTICS v_loaded = ROW_COUNT;
+    RETURN QUERY SELECT v_loaded, jsonb_array_length(p) - v_loaded;
+END;
+$$;
+
+-- Match every unmatched bank line to the invoice(s) it pays, oldest line first.
+-- Only a match that is certain is made; everything else goes to review with the reason:
+--   1. the line names invoice or order numbers and pays exactly what they still owe
+--      ("reference", or "reference_several_invoices" when one deposit pays several)
+--   2. no reference, but exactly one open invoice owes this amount and the customer's
+--      surname is in the description ("amount_and_name")
+--   review: a named invoice that's already paid (customer paid twice), the right
+--   reference with the wrong amount, an amount that fits several invoices, a likely match
+--   with no reference or name, or nothing that fits.
+-- Returns the matches still to be recorded in Zoho Books.
+DROP FUNCTION IF EXISTS kivi_reconcile_bank();
+CREATE FUNCTION kivi_reconcile_bank()
+RETURNS TABLE (bank_txn_id int, statement_date text, payment_amount numeric, bank_ref text, description text,
+               invoice_id int, books_invoice_id text, invoice_number text, amount_applied numeric, rule text)
+LANGUAGE plpgsql AS $$
+#variable_conflict use_column
+DECLARE
+    t        record;
+    v_text   text;
+    v_refs   int[];
+    v_owed   numeric;
+    v_names  text;
+    v_open   int;
+    v_cands  int[];
+    v_review text;
+BEGIN
+    UPDATE bank_transactions SET status = 'ignored', review_reason = 'Money out, not a customer payment'
+    WHERE status = 'unmatched' AND amount <= 0;
+
+    FOR t IN SELECT * FROM bank_transactions WHERE status = 'unmatched' ORDER BY statement_date, id LOOP
+        v_text := kivi_words(t.description || ' ' || coalesce(t.bank_ref, ''));
+        v_review := NULL;
+
+        -- invoices the line names, by invoice number or order number
+        SELECT array_agg(DISTINCT i.id) INTO v_refs
+        FROM invoices i JOIN orders o ON o.id = i.order_id
+        WHERE i.status <> 'void'
+          AND (position(' ' || upper(i.invoice_number) || ' ' IN v_text) > 0
+               OR position(' ' || upper(o.order_number) || ' ' IN v_text) > 0);
+
+        IF v_refs IS NOT NULL THEN
+            SELECT sum(greatest(kivi_invoice_outstanding(i.id), 0)), string_agg(i.invoice_number, ', ' ORDER BY i.invoice_number),
+                   count(*) FILTER (WHERE kivi_invoice_outstanding(i.id) > 0 AND i.books_invoice_id IS NOT NULL)
+            INTO v_owed, v_names, v_open
+            FROM invoices i WHERE i.id = ANY (v_refs);
+
+            IF v_open = 0 THEN
+                SELECT 'Names ' || v_names || ', which is already paid' ||
+                       coalesce(' (bank line of ' || to_char(max(b.statement_date), 'DD/MM/YYYY') || ')', '') ||
+                       ': the customer may have paid twice'
+                INTO v_review
+                FROM bank_matches m JOIN bank_transactions b ON b.id = m.bank_txn_id
+                WHERE m.invoice_id = ANY (v_refs) AND b.id <> t.id;
+            ELSIF v_open = cardinality(v_refs) AND v_owed = t.amount THEN
+                INSERT INTO bank_matches (bank_txn_id, invoice_id, amount, rule)
+                SELECT t.id, i.id, kivi_invoice_outstanding(i.id),
+                       CASE WHEN cardinality(v_refs) = 1 THEN 'reference' ELSE 'reference_several_invoices' END
+                FROM invoices i WHERE i.id = ANY (v_refs);
+                UPDATE bank_transactions SET status = 'matched', review_reason = NULL WHERE id = t.id;
+                CONTINUE;
+            ELSE
+                v_review := format('Names %s, but paid $%s and $%s is owed (difference $%s)',
+                                   v_names, t.amount, v_owed, t.amount - v_owed);
+            END IF;
+        ELSE
+            -- no reference: an open invoice for exactly this amount whose customer's surname is named
+            SELECT array_agg(i.id) INTO v_cands
+            FROM invoices i
+            JOIN orders o ON o.id = i.order_id
+            JOIN customers c ON c.id = o.customer_id
+            WHERE i.status IN ('draft', 'sent') AND i.books_invoice_id IS NOT NULL
+              AND kivi_invoice_outstanding(i.id) = t.amount
+              AND position(' ' || (regexp_split_to_array(trim(upper(c.full_name)), '\s+'))[
+                      cardinality(regexp_split_to_array(trim(upper(c.full_name)), '\s+'))] || ' ' IN v_text) > 0;
+
+            IF cardinality(v_cands) = 1 THEN
+                INSERT INTO bank_matches (bank_txn_id, invoice_id, amount, rule) VALUES (t.id, v_cands[1], t.amount, 'amount_and_name');
+                UPDATE bank_transactions SET status = 'matched', review_reason = NULL WHERE id = t.id;
+                CONTINUE;
+            ELSIF cardinality(v_cands) > 1 THEN
+                v_review := format('%s open invoices for $%s from customers with this name: pick the right one',
+                                   cardinality(v_cands), t.amount);
+            ELSE
+                SELECT count(*), string_agg(i.invoice_number, ', ' ORDER BY i.invoice_number) INTO v_open, v_names
+                FROM invoices i
+                WHERE i.status IN ('draft', 'sent') AND i.books_invoice_id IS NOT NULL
+                  AND kivi_invoice_outstanding(i.id) = t.amount;
+                v_review := CASE
+                    WHEN v_open = 1 THEN format('Probably %s (same amount), but there is no reference or customer name to confirm it', v_names)
+                    WHEN v_open > 1 THEN format('%s open invoices for $%s (%s) and nothing to tell them apart', v_open, t.amount, v_names)
+                    ELSE 'No open invoice matches this payment' END;
+            END IF;
+        END IF;
+
+        UPDATE bank_transactions SET status = 'needs_review', review_reason = v_review WHERE id = t.id;
+    END LOOP;
+
+    RETURN QUERY
+    SELECT b.id, to_char(b.statement_date, 'YYYY-MM-DD'), b.amount, b.bank_ref, b.description,
+           i.id, i.books_invoice_id, i.invoice_number, m.amount, m.rule
+    FROM bank_matches m
+    JOIN bank_transactions b ON b.id = m.bank_txn_id
+    JOIN invoices i ON i.id = m.invoice_id
+    WHERE m.payment_id IS NULL
+    ORDER BY b.statement_date, b.id, i.id;
+END;
+$$;
+
+-- Save what Zoho Books said for each matched bank line. Recorded: a payment row per invoice
+-- and the invoice marked paid once nothing is owed. Refused: the match is undone and the
+-- line goes to review with Books' reason, so it is never half-recorded.
+CREATE OR REPLACE FUNCTION kivi_record_bank_payments(p jsonb)
+RETURNS TABLE (recorded int, refused int, amount_recorded numeric)
+LANGUAGE plpgsql AS $$
+DECLARE r jsonb; m record; v_pay int; v_rec int := 0; v_ref int := 0; v_amt numeric := 0;
+BEGIN
+    FOR r IN SELECT * FROM jsonb_array_elements(p) LOOP
+        IF r->>'outcome' = 'recorded' THEN
+            FOR m IN SELECT * FROM bank_matches WHERE bank_txn_id = (r->>'bank_txn_id')::int AND payment_id IS NULL LOOP
+                INSERT INTO payments (invoice_id, amount, method, reference, paid_at)
+                VALUES (m.invoice_id, m.amount, 'bank_transfer', r->>'reference', (r->>'statement_date')::date)
+                RETURNING id INTO v_pay;
+                UPDATE bank_matches SET payment_id = v_pay, books_payment_id = r->>'books_payment_id' WHERE id = m.id;
+            END LOOP;
+
+            UPDATE invoices i SET status = CASE WHEN kivi_invoice_outstanding(i.id) <= 0 THEN 'paid' ELSE 'sent' END
+            WHERE i.id IN (SELECT invoice_id FROM bank_matches WHERE bank_txn_id = (r->>'bank_txn_id')::int);
+            v_rec := v_rec + 1;
+            v_amt := v_amt + (r->>'amount')::numeric;
+        ELSE
+            DELETE FROM bank_matches WHERE bank_txn_id = (r->>'bank_txn_id')::int AND payment_id IS NULL;
+            UPDATE bank_transactions SET status = 'needs_review', review_reason = 'Zoho Books refused the payment: ' || (r->>'error')
+            WHERE id = (r->>'bank_txn_id')::int;
+            v_ref := v_ref + 1;
+        END IF;
+    END LOOP;
+    RETURN QUERY SELECT v_rec, v_ref, v_amt;
+END;
+$$;

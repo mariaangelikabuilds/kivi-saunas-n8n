@@ -89,6 +89,15 @@ def chat_messages():
     return http("GET", f"{MOCK}/chat/messages")[1]
 
 
+def zoho_call(method, path, body=None):
+    for _ in range(5):  # the mock rate-limits every 5th CRM call with a 429
+        status, data = http(method, f"{MOCK}{path}", body, zh)
+        if status != 429:
+            return data
+        time.sleep(1)
+    raise RuntimeError(f"{path} still rate limited")
+
+
 # ---------------------------------------------------------------------------------
 print("\n06 Nightly data checks (baseline: the seeded mistakes)")
 status, body = run_now("data-checks")
@@ -307,6 +316,62 @@ cust = sql("SELECT c.id FROM orders o JOIN customers c ON c.id = o.customer_id W
 check("intake still works after the fixes and finds the merged customer", status == 201 and cust == "11", (status, body, cust))
 
 # ---------------------------------------------------------------------------------
+print("\n09 Bank reconciliation (bank CSV -> SQL matching -> Zoho Books payments)")
+root = pathlib.Path(__file__).resolve().parent.parent
+gen = subprocess.run([sys.executable, "scripts/make_bank_statement.py", "--make-orders", "--expect", "/tmp/kivi_bank_expected.json"],
+                     cwd=root, capture_output=True, text=True, timeout=300)
+check("statement generator made a CSV from the open invoices", gen.returncode == 0 and gen.stdout.startswith("Date,"),
+      gen.stderr[-400:])
+exp = json.load(open("/tmp/kivi_bank_expected.json"))
+books_q = "organization_id=700000001"
+zh = {"Authorization": "Zoho-oauthtoken " + http("POST", f"{MOCK}/oauth/v2/token?grant_type=refresh_token&client_id=kivi-local-client"
+                   f"&client_secret=kivi-local-secret&refresh_token=kivi-local-refresh")[1]["access_token"]}  # tokens last 2 minutes
+before = http("GET", f"{MOCK}/admin/zoho")[1]["books"]["customerpayments"]
+status, body = http("POST", f"{N8N}/finance/bank-feed", {"csv": gen.stdout}, OPS_KEY, timeout=120)
+check("statement accepted: 8 lines loaded, 1 broken line rejected with the reason",
+      status == 200 and body.get("loaded") == 8 and len(body.get("rejected", [])) == 1
+      and "bad date" in body["rejected"][0]["reason"], body)
+
+
+def line_status(desc, date):
+    d, m, y = date.split("/")
+    return sql(f"SELECT status || '|' || coalesce(review_reason, '') FROM bank_transactions "
+               f"WHERE description = '{desc}' AND statement_date = '{y}-{m}-{d}' ORDER BY id LIMIT 1")
+
+
+for l in exp["lines"]:
+    if l["status"] == "rejected":
+        continue
+    got = line_status(l["description"], l["date"])
+    check(f"{l['description'][:38]:38} -> {l['status']} ({l['detail']})",
+          got.startswith(l["status"] + "|") and (l["status"] == "matched" or l["detail"].lower() in got.lower()), got)
+rules = sql("SELECT string_agg(DISTINCT rule, ',' ORDER BY rule) FROM bank_matches")
+check("matched by reference, by order number, one transfer for two invoices, and by amount + surname",
+      rules == "amount_and_name,reference,reference_several_invoices", rules)
+inv = exp["invoices"]
+paid = [inv["exact"], inv["by_order"], *inv["two"], inv["by_name"]]
+local = sql("SELECT string_agg(invoice_number || ':' || status, ',' ORDER BY invoice_number) FROM invoices "
+            f"WHERE invoice_number IN ({','.join(repr(x) for x in paid + [inv['short']])})")
+check("the five paid invoices are marked paid; the short-paid one is not",
+      all(f"{x}:paid" in local for x in paid) and f"{inv['short']}:paid" not in local, local)
+bk = {i["invoice_number"]: i for i in zoho_call("GET", f"/books/v3/invoices?{books_q}&per_page=200")["invoices"]}
+check("Zoho Books shows them paid with nothing left owing",
+      all(bk[x]["status"] == "paid" and bk[x]["balance"] == 0 for x in paid), {x: (bk[x]["status"], bk[x]["balance"]) for x in paid})
+after = http("GET", f"{MOCK}/admin/zoho")[1]["books"]["customerpayments"]
+check("one Books payment per matched bank line (4), the two-invoice transfer as one payment",
+      after - before == 4, (before, after))
+check("each payment is linked to its Books payment id in Postgres",
+      sql("SELECT count(*) FROM bank_matches WHERE books_payment_id IS NULL OR payment_id IS NULL") == "0")
+status, body = http("POST", f"{N8N}/finance/bank-feed", {"csv": gen.stdout}, OPS_KEY, timeout=120)
+check("the same statement sent again: every line skipped, nothing paid twice",
+      status == 200 and body.get("loaded") == 0 and body.get("skipped") == 8
+      and http("GET", f"{MOCK}/admin/zoho")[1]["books"]["customerpayments"] == after, body)
+status, body = http("POST", f"{N8N}/finance/bank-feed", {"csv": "Posted,Thing\n1,2"}, OPS_KEY)
+check("a file that isn't a bank statement gets 400 and says why", status == 400 and "header" in body.get("error", ""), body)
+msg = chat_messages()[-1]["text"] if chat_messages() else ""
+check("finance gets the summary in chat with what needs a look", "Recorded 4 payment(s)" in msg or "need a look" in msg, msg[:300])
+
+# ---------------------------------------------------------------------------------
 print("\nZoho bootstrap script (what you'd run on a real account), from an empty Zoho")
 http("POST", f"{MOCK}/admin/empty-zoho")
 boot = lambda *extra, env=None: subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "zoho_bootstrap.py"), *extra],
@@ -331,14 +396,6 @@ tok = http("POST", f"{MOCK}/oauth/v2/token?grant_type=refresh_token&client_id=ki
                    f"&client_secret=kivi-local-secret&refresh_token=kivi-local-refresh")[1]["access_token"]
 zh = {"Authorization": f"Zoho-oauthtoken {tok}"}
 
-
-def zoho_call(method, path, body=None):
-    for _ in range(5):  # the mock rate-limits every 5th CRM call with a 429
-        status, data = http(method, f"{MOCK}{path}", body, zh)
-        if status != 429:
-            return data
-        time.sleep(1)
-    raise RuntimeError(f"{path} still rate limited")
 
 
 pid = zoho_call("POST", "/crm/v8/Products", {"data": [{"Product_Name": "Mystery item"}]})["data"][0]["details"]["id"]
@@ -377,6 +434,8 @@ check("enquiry with a wrong key is refused", status in (401, 403), status)
 status, body = http("POST", f"{N8N}/enquiries", {"enquiry_id": "T-2", "email": "not-an-email", "message": ""}, WEBSHOP_KEY)
 check("invalid enquiry gets 400 with the problems listed", status == 400 and len(body.get("problems", [])) == 2, body)
 
+zh = {"Authorization": "Zoho-oauthtoken " + http("POST", f"{MOCK}/oauth/v2/token?grant_type=refresh_token&client_id=kivi-local-client"
+                   f"&client_secret=kivi-local-secret&refresh_token=kivi-local-refresh")[1]["access_token"]}  # tokens last 2 minutes
 status, body = enquiry("E-1001", "T-1001")
 check("good enquiry accepted at once (202)", status == 202 and body.get("status") == "accepted", body)
 check("it becomes a draft quote priced from the database (not the AI)",
