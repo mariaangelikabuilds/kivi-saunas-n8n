@@ -16,7 +16,10 @@ later can find what it does, what it touches and what to check when it breaks.
 | 08 | [AI enquiry triage](08-ai-enquiry-triage.md) | Website enquiry webhook | `enquiries`, `ai_runs`, draft quotes, Zoho CRM leads, chat |
 | 09 | [Bank reconciliation](09-bank-reconciliation.md) | Bank statement CSV (webhook) | `bank_transactions`, payments, Zoho Books payments, chat |
 | 10 | [Daily sales export to Google Cloud](10-daily-sales-export-to-google-cloud.md) | Nightly 3:00 / run now | Cloud Storage files, `export_runs`, chat on failure |
-| 90 | [Zoho access token](90-zoho-access-token.md) | Called by 01, 02, 03, 08, 09 | token cache in `sync_state` |
+| 11 | [Ask the database](11-ask-the-database.md) | Question webhook | `ai_questions`, chat on refusals (reads `analytics` views only) |
+| 12 | [Retry queue](12-retry-queue.md) | Every 5 min / run now | `retry_queue`, payments, Zoho Books payments, chat |
+| 13 | [Zoho Books payment sync](13-zoho-books-payment-sync.md) | Zoho Books webhook (shared secret) | payments, invoices, bank lines, `dq_issues`, chat |
+| 90 | [Zoho access token](90-zoho-access-token.md) | Called by 01, 02, 03, 08, 09, 12, 13 | token cache in `sync_state` |
 
 All times are Sydney time (`GENERIC_TIMEZONE=Australia/Sydney`). Every workflow except 00
 names 00 as its error workflow, and every one writes what it did to `integration_log`.

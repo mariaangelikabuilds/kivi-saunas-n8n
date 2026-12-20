@@ -19,6 +19,7 @@ services:
       - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
       - ./db/checks/data_quality.sql:/docker-entrypoint-initdb.d/03-data-quality.sql:ro
       - ./db/functions.sql:/docker-entrypoint-initdb.d/04-functions.sql:ro
+      - ./db/analytics.sql:/docker-entrypoint-initdb.d/05-analytics.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U kivi -d kivi_ops"]
       interval: 3s
@@ -38,7 +39,11 @@ services:
       N8N_STATUS_URL: http://localhost:5678/webhook/ops-status
       SAMPLE_DATA: /zoho/sample_data.json
       AI_FIXTURES: /ai/enquiries.json
+      AI_QUESTION_FIXTURES: /ai/questions.json
       GCP_SA_KEY_FILE: /gcp/local-service-account.json
+      # Zoho Books webhooks (workflow 13): where the mock posts payment created/deleted events
+      BOOKS_WEBHOOK_URL: http://n8n:5678/webhook/zoho/books-payments
+      BOOKS_WEBHOOK_SECRET: local-books-hook-secret
     volumes: ["./mock-apis:/app:ro", "./zoho:/zoho:ro", "./ai:/ai:ro", "./gcp:/gcp:ro"]
     ports: ["8080:8080"]
 
@@ -89,6 +94,9 @@ services:
       LLM_API_VERSION: ${LLM_API_VERSION:-2023-06-01}
       LLM_MODEL: ${LLM_MODEL:-mock-enquiry-reader}
       LLM_EFFORT: ${LLM_EFFORT:-}
+      # Ask the database (workflow 11): limits for the SQL the AI writes
+      ASK_MAX_COST: ${ASK_MAX_COST:-100000}
+      ASK_MAX_ROWS: ${ASK_MAX_ROWS:-200}
       # Google Cloud export (workflow 10). Defaults: the local storage emulator and a throwaway key
       # made by scripts/setup.sh. .env.gcp (docs/google-cloud.md) switches to a real bucket.
       GCS_API_URL: ${GCS_API_URL:-http://fake-gcs:4443}

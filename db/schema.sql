@@ -123,10 +123,14 @@ CREATE TABLE payments (
     id              serial PRIMARY KEY,
     invoice_id      int  NOT NULL REFERENCES invoices(id),
     amount          numeric(12,2) NOT NULL,
-    method          text NOT NULL CHECK (method IN ('card', 'bank_transfer', 'finance')),
+    method          text NOT NULL CHECK (method IN ('card', 'bank_transfer', 'finance', 'other')),
     reference       text,
-    paid_at         timestamptz NOT NULL DEFAULT now()
+    paid_at         timestamptz NOT NULL DEFAULT now(),
+    source          text NOT NULL DEFAULT 'local' CHECK (source IN ('local', 'bank_recon', 'books_sync')),
+    books_payment_id text                     -- the Zoho Books customer payment this came from or went to
 );
+-- one local row per Books payment per invoice: a webhook delivered twice can't pay twice
+CREATE UNIQUE INDEX payments_books_payment_idx ON payments (books_payment_id, invoice_id) WHERE books_payment_id IS NOT NULL;
 
 -- ---------- Customer support ----------
 CREATE TABLE support_tickets (
@@ -256,7 +260,7 @@ CREATE TABLE bank_transactions (
     amount          numeric(12,2) NOT NULL,   -- + money in, - money out
     bank_ref        text,
     status          text NOT NULL DEFAULT 'unmatched'
-                    CHECK (status IN ('unmatched', 'matched', 'needs_review', 'ignored')),
+                    CHECK (status IN ('unmatched', 'matched', 'queued', 'needs_review', 'ignored')),
     review_reason   text,
     loaded_at       timestamptz NOT NULL DEFAULT now()
 );
@@ -288,4 +292,59 @@ CREATE TABLE export_runs (
     status          text NOT NULL CHECK (status IN ('ok', 'mismatch', 'failed')),
     error           text,
     created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+-- ---------- Ask the database (workflow 11) ----------
+-- One row per question. Holds every SQL the AI wrote, what the checks said about it, what the
+-- database returned and whether the written answer matched the numbers.
+CREATE TABLE ai_questions (
+    id              serial PRIMARY KEY,
+    question        text NOT NULL,
+    status          text NOT NULL CHECK (status IN ('answered', 'answer_withheld', 'refused', 'cannot_answer',
+                                                    'query_failed', 'ai_failed')),
+    attempts        jsonb NOT NULL,           -- each SQL the AI wrote, its checks and what the database said
+    final_sql       text,
+    row_count       int,
+    answer          text,
+    answer_checks   jsonb,
+    reasons         jsonb NOT NULL DEFAULT '[]',
+    model           text,
+    input_tokens    int,
+    output_tokens   int,
+    latency_ms      int,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+-- ---------- Retry queue (workflow 12) ----------
+-- A call to another system that failed for a reason that may pass (HTTP 5xx, 429, a timeout)
+-- waits here instead of being lost or retried blindly. Workflow 12 replays due jobs with
+-- exponential backoff and, before replaying a write, checks whether the first try landed after all.
+CREATE TABLE retry_queue (
+    id              bigserial PRIMARY KEY,
+    kind            text NOT NULL CHECK (kind IN ('books_payment')),
+    idempotency_key text NOT NULL UNIQUE,     -- the same job can't be queued twice
+    payload         jsonb NOT NULL,           -- everything needed to replay the call
+    ref             text,                     -- business key, e.g. the bank line id
+    status          text NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'running', 'done', 'dead', 'cancelled')),
+    attempts        int NOT NULL DEFAULT 1,   -- the original call counts as the first
+    max_attempts    int NOT NULL DEFAULT 8,
+    next_attempt_at timestamptz NOT NULL,
+    locked_at       timestamptz,              -- set while a worker holds the job
+    last_status     int,                      -- last HTTP status (null for a network error)
+    last_error      text,
+    history         jsonb NOT NULL DEFAULT '[]',  -- one entry per attempt
+    result          jsonb,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    finished_at     timestamptz
+);
+CREATE INDEX retry_queue_due_idx ON retry_queue (next_attempt_at) WHERE status = 'pending';
+
+-- ---------- Zoho Books sync back (workflow 13) ----------
+-- Payments deleted in Zoho Books. Webhooks can arrive out of order: if "deleted" comes before
+-- "created", this remembers it so the late "created" is ignored instead of re-adding the payment.
+CREATE TABLE books_deleted_payments (
+    books_payment_id text PRIMARY KEY,
+    deleted_at       timestamptz NOT NULL DEFAULT now(),
+    event_id         text
 );

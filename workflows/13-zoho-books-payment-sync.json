@@ -1,0 +1,482 @@
+{
+  "id": "kivi13bookssync0",
+  "name": "13 Zoho Books payment sync",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi13bookssync0-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 13 Zoho Books payment sync  (POST /webhook/zoho/books-payments, from a Books webhook)\nFinance also records and deletes payments **in Zoho Books** directly. A Books workflow rule\non Customer Payments posts each create/delete here (secret header), and Postgres follows.\n`kivi_apply_books_payment_event()` decides, in one transaction:\n\n- **Each event once** (`webhook_events`): a redelivered webhook changes nothing.\n- **Ours?** A reference `KIVI-BANK-<line>` means workflow 09/12 made it: link it to the bank\n  line instead of adding it again. If the retry queue is still trying to make that payment,\n  the job is **cancelled**: Books already has it.\n- **Entered by hand**: added locally (source `books_sync`), invoice marked paid if settled.\n  An invoice we don't have becomes a data issue.\n- **Deleted**: removes only payments that came from Books. Deleting one our bank\n  reconciliation made sends the bank line back to review instead of quietly undoing it.\n- **Out of order**: a delete that arrives before its create leaves a tombstone; the late\n  create is ignored.\n\nThen it asks Books for each touched invoice's balance. If it differs from ours (a webhook\nwas lost, say), that's a `books_balance_drift` issue and finance is told.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n02",
+      "name": "Books payment event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "zoho/books-payments",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviBooksHook001",
+          "name": "Zoho Books webhook secret"
+        }
+      },
+      "webhookId": "5d0c2f4e-13aa-4b7e-9c11-000000000013"
+    },
+    {
+      "id": "kivi13bookssync0-n03",
+      "name": "Apply the event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kivi_apply_books_payment_event($1::jsonb) AS result",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.body || {})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n04",
+      "name": "Valid event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Valid event?-c1",
+              "leftValue": "={{ $json.result.outcome !== 'invalid' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n05",
+      "name": "Reject event",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: $json.result.detail }) }}",
+        "options": {
+          "responseCode": "={{ 400 }}"
+        }
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n06",
+      "name": "Changed our records?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        -60
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Changed our records?-c1",
+              "leftValue": "={{ ($json.result.invoices || []).length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n07",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        -160
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n08",
+      "name": "Compare balances with Books",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -160
+      ],
+      "parameters": {
+        "jsCode": "const helpers = this.helpers;\nconst token = $('Get Zoho token').first().json.access_token;\nconst result = $('Apply the event').first().json.result;\nconst out = [];\nfor (const inv of result.invoices) {\n  if (!inv.books_invoice_id) continue;\n  try {\n    const res = await helpers.httpRequest({ method: 'GET', url: `${$env.ZOHO_API_URL}/books/v3/invoices/${inv.books_invoice_id}`,\n      qs: { organization_id: $env.ZOHO_BOOKS_ORG_ID }, json: true, timeout: 15000,\n      headers: { Authorization: `Zoho-oauthtoken ${token}` } });\n    out.push({ invoice_number: inv.invoice_number, local_balance: Math.max(Number(inv.local_balance), 0),\n               books_balance: Number(res.invoice.balance) });\n  } catch (e) {\n    out.push({ invoice_number: inv.invoice_number, error: e.message });   // can't compare now; the nightly checks still run\n  }\n}\nreturn [{ json: { compared: out } }];\n"
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n09",
+      "name": "Record balance drift",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        -160
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH d AS (SELECT * FROM jsonb_to_recordset($1::jsonb)\n             AS x(invoice_number text, local_balance numeric, books_balance numeric)\n           WHERE books_balance IS NOT NULL),\nfixed AS (UPDATE dq_issues q SET resolved_at = now()\n          FROM d\n          WHERE q.check_name = 'books_balance_drift' AND q.entity = 'invoice' AND q.entity_id = d.invoice_number\n            AND q.resolved_at IS NULL AND d.local_balance = d.books_balance\n          RETURNING q.entity_id),\nfound AS (INSERT INTO dq_issues (check_name, entity, entity_id, severity, detail)\n          SELECT 'books_balance_drift', 'invoice', invoice_number, 'high',\n                 format('Zoho Books says $%s is owed on %s; our records say $%s', books_balance, invoice_number, local_balance)\n          FROM d WHERE local_balance <> books_balance\n          ON CONFLICT (check_name, entity, entity_id)\n          DO UPDATE SET last_seen = now(), detail = EXCLUDED.detail, resolved_at = NULL\n          RETURNING entity_id, detail)\nSELECT coalesce((SELECT json_agg(json_build_object('invoice_number', entity_id, 'detail', detail)) FROM found), '[]') AS drift,\n       (SELECT count(*) FROM fixed) AS fixed",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.compared)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n10",
+      "name": "Decide what to tell finance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const result = $('Apply the event').first().json.result;\nlet drift = [];\ntry { drift = $('Record balance drift').first().json.drift || []; } catch (e) { /* nothing compared */ }\nconst money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\nconst pay = ($('Books payment event').first().json.body.data || {}).payment || {};\nconst lines = [];\nif (result.outcome === 'needs_review') {\n  lines.push(`A payment our bank reconciliation recorded (${result.books_payment_id}, ${money(pay.amount)}) was deleted in Zoho Books. ` +\n             'The bank line is back in review.');\n}\nif ((result.unknown_invoices || []).length) {\n  lines.push(`Zoho Books payment ${result.books_payment_id} (${money(pay.amount)}) is applied to invoice(s) we don't have: ` +\n             result.unknown_invoices.join(', '));\n}\nif (result.kivi_reference_unmatched) {\n  lines.push(`Zoho Books payment ${result.books_payment_id} has our reference ${pay.reference_number} but doesn't match that bank line; ` +\n             'it was saved as a payment entered in Books.');\n}\nfor (const d of drift) lines.push(`Balance differs: ${d.detail}.`);\nreturn [{ json: { ...result, drift, alert: lines.length ? 'Zoho Books sync: ' + lines.join('\\n') : '' } }];\n"
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n11",
+      "name": "Anything for finance?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Anything for finance?-c1",
+              "leftValue": "={{ !!$json.alert }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n12",
+      "name": "Tell finance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $('Decide what to tell finance').first().json.alert }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi13bookssync0-n13",
+      "name": "Log the event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2200,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['13 Zoho Books payment sync', $execution.id, 'books_payment_event', $('Decide what to tell finance').first().json.alert ? 'warn' : 'info', 'Books payment ' + $('Decide what to tell finance').first().json.books_payment_id + ': ' + $('Decide what to tell finance').first().json.outcome, $('Decide what to tell finance').first().json.books_payment_id, JSON.stringify($('Decide what to tell finance').first().json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi13bookssync0-n14",
+      "name": "Reply to Books",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2420,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, ...$('Decide what to tell finance').first().json }) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Books payment event": {
+      "main": [
+        [
+          {
+            "node": "Apply the event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply the event": {
+      "main": [
+        [
+          {
+            "node": "Valid event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid event?": {
+      "main": [
+        [
+          {
+            "node": "Changed our records?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Changed our records?": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Decide what to tell finance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Compare balances with Books",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare balances with Books": {
+      "main": [
+        [
+          {
+            "node": "Record balance drift",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record balance drift": {
+      "main": [
+        [
+          {
+            "node": "Decide what to tell finance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide what to tell finance": {
+      "main": [
+        [
+          {
+            "node": "Anything for finance?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything for finance?": {
+      "main": [
+        [
+          {
+            "node": "Tell finance",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log the event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell finance": {
+      "main": [
+        [
+          {
+            "node": "Log the event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the event": {
+      "main": [
+        [
+          {
+            "node": "Reply to Books",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

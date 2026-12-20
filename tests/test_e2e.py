@@ -372,6 +372,250 @@ msg = chat_messages()[-1]["text"] if chat_messages() else ""
 check("finance gets the summary in chat with what needs a look", "Recorded 4 payment(s)" in msg or "need a look" in msg, msg[:300])
 
 # ---------------------------------------------------------------------------------
+def mock_cfg(**kw):
+    return http("POST", f"{MOCK}/admin/config", kw)[1]
+
+
+def books_payments():
+    return http("GET", f"{MOCK}/admin/zoho")[1]["books"]["customerpayments"]
+
+
+def fresh_invoices(n, tag):
+    """Place n web orders and invoice them in Books (workflow 03). Returns [(invoice_number, amount)]."""
+    prices = dict(r.split("|") for r in sql("SELECT sku, unit_price FROM products").splitlines())
+    skus = ["KS-THERMO", "KS-LIGHT-LED", "KS-STONES-20"]
+    run = time.strftime("%H%M%S")
+    for k in range(n):
+        sku, qty = skus[k % 3], 1 + k // 3
+        http("POST", f"{N8N}/webshop/orders",
+             web_order(f"WS-{tag}-{run}-{k}", [{"sku": sku, "qty": qty, "unit_price": float(prices[sku])}],
+                       email=f"{tag.lower()}{k}.{run}@example.com", name=f"{tag.title()} Tester{run}x{k}"), WEBSHOP_KEY)
+    run_now("invoices")
+    rows = sql("SELECT i.invoice_number || '|' || kivi_invoice_outstanding(i.id) FROM invoices i JOIN orders o ON o.id = i.order_id "
+               f"WHERE o.external_ref LIKE 'WS-{tag}-{run}-%' AND i.books_invoice_id IS NOT NULL ORDER BY o.external_ref")
+    return [(r.split("|")[0], float(r.split("|")[1])) for r in rows.splitlines() if r]
+
+
+def bank_feed(lines):
+    csv = "Date,Description,Amount\n" + "".join(f"19/12/2026,{d},{a:.2f}\n" for d, a in lines)
+    return http("POST", f"{N8N}/finance/bank-feed", {"csv": csv}, OPS_KEY, timeout=120)
+
+
+def line_id(desc):
+    return sql(f"SELECT id FROM bank_transactions WHERE description = '{desc}' ORDER BY id DESC LIMIT 1")
+
+
+def job(line):
+    """status|attempts|seconds until the next try"""
+    return sql("SELECT status || '|' || attempts || '|' || round(extract(epoch FROM next_attempt_at - now())) "
+               f"FROM retry_queue WHERE ref = '{line}'")
+
+
+def make_due(*lines):
+    sql(f"UPDATE retry_queue SET next_attempt_at = now() - interval '1 second' WHERE ref IN ({','.join(repr(str(l)) for l in lines)})")
+
+
+def wait_s(line):
+    return int(float(job(line).split("|")[2]))
+
+
+def paid_count(invoice_number):
+    return sql(f"SELECT count(*) FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.invoice_number = '{invoice_number}'")
+
+
+print("\n12 Retry queue (Zoho Books outages, timeouts and dead letters)")
+mock_cfg(booksWebhooks=False)   # section 13 covers Books' webhooks; here only the queue acts
+inv12 = fresh_invoices(7, "RQ")
+check("7 fresh invoices in Zoho Books to pay", len(inv12) == 7, inv12)
+A, B, C, D, E, F, G = inv12
+p0 = books_payments()
+mock_cfg(booksPaymentOutage=True)
+status, body = bank_feed([(f"TRANSFER {A[0]} RQ A", A[1]), (f"TRANSFER {B[0]} RQ B", B[1])])
+check("Books down: both payments queued, none recorded, none sent to review",
+      status == 200 and body.get("queued") == 2 and body.get("recorded") == 0 and body.get("refused") == 0, body)
+la, lb = line_id(f"TRANSFER {A[0]} RQ A"), line_id(f"TRANSFER {B[0]} RQ B")
+st = sql(f"SELECT string_agg(status || ':' || review_reason, ' / ') FROM bank_transactions WHERE id IN ({la},{lb})")
+check("the bank lines wait as 'queued' and say why", st.count("queued:") == 2 and "HTTP 503" in st and "retrying automatically" in st, st)
+check("one job per line; the first retry is due in about a minute (48-72 s)",
+      job(la).startswith("pending|1|") and 45 <= wait_s(la) <= 72, job(la))
+check("finance is told they will be retried", "will be retried automatically" in chat_messages()[-1]["text"], chat_messages()[-1])
+check("only one POST per payment while Books was down (no blind retries)",
+      sum(1 for r in http("GET", f"{MOCK}/admin/requests")[1]
+          if r.get("method") == "POST" and "customerpayments" in r.get("path", "")) >= 2 and books_payments() == p0)
+make_due(la, lb)
+run_now("retry-queue")
+check("worker during the outage: tries again, then backs off longer (96-144 s)",
+      job(la).startswith("pending|2|") and 90 <= wait_s(la) <= 144, job(la))
+check("nothing was paid while Books was down", books_payments() == p0)
+mock_cfg(booksRetryAfterSeconds=900)
+make_due(lb)
+run_now("retry-queue")
+check("Books' Retry-After (900 s) is used when it is longer than the backoff", 880 <= wait_s(lb) <= 905, job(lb))
+mock_cfg(booksPaymentOutage=False, booksRetryAfterSeconds=0)
+make_due(la, lb)
+status, body = run_now("retry-queue")
+check("Books back: both jobs done, exactly one Books payment each",
+      job(la).startswith("done|3|") and job(lb).startswith("done|4|") and books_payments() == p0 + 2, (job(la), job(lb), body))
+st = sql(f"SELECT string_agg(i.invoice_number || ':' || i.status, ',') FROM invoices i WHERE i.invoice_number IN ('{A[0]}','{B[0]}')")
+bk = {i["invoice_number"]: i for i in zoho_call("GET", f"/books/v3/invoices?{books_q}&per_page=200")["invoices"]}
+check("bank lines matched, invoices paid here and in Zoho Books",
+      sql(f"SELECT string_agg(status, ',') FROM bank_transactions WHERE id IN ({la},{lb})") == "matched,matched"
+      and st.count(":paid") == 2 and bk[A[0]]["balance"] == 0 and bk[B[0]]["balance"] == 0, (st, bk[A[0]]["balance"]))
+hist = sql(f"SELECT string_agg(coalesce(e->>'http_status', '-'), ',' ORDER BY (e->>'attempt')::int) "
+           f"FROM retry_queue, jsonb_array_elements(history) e WHERE ref = '{la}'")
+check("each job keeps a history of its tries (503, 503, 201)", hist == "503,503,201", hist)
+
+# the dangerous case: Books saved the payment, the answer was lost
+mock_cfg(booksPaymentSaveThenTimeout=1)
+p1 = books_payments()
+status, body = bank_feed([(f"TRANSFER {C[0]} RQ C", C[1])])
+lc = line_id(f"TRANSFER {C[0]} RQ C")
+check("Books saved the payment but answered 504: queued, not retried on the spot",
+      body.get("queued") == 1 and books_payments() == p1 + 1, (body, books_payments() - p1))
+make_due(lc)
+run_now("retry-queue")
+note = sql(f"SELECT history->-1->>'note' FROM retry_queue WHERE ref = '{lc}'")
+check("the worker finds it already in Books and doesn't send it again",
+      job(lc).startswith("done|") and books_payments() == p1 + 1 and "already in Zoho Books" in (note or ""), (job(lc), note))
+check("the invoice is paid once, linked to that Books payment",
+      paid_count(C[0]) == "1" and sql(f"SELECT count(*) FROM bank_matches WHERE bank_txn_id = {lc} AND books_payment_id LIKE '4644%'") == "1")
+
+# out of tries: dead letter
+mock_cfg(booksPaymentOutage=True)
+bank_feed([(f"TRANSFER {D[0]} RQ D", D[1])])
+ld = line_id(f"TRANSFER {D[0]} RQ D")
+sql(f"UPDATE retry_queue SET max_attempts = 2 WHERE ref = '{ld}'")
+make_due(ld)
+run_now("retry-queue")
+st = sql(f"SELECT status || ':' || review_reason FROM bank_transactions WHERE id = {ld}")
+check("after its last try the job is dead and the bank line goes to review with why",
+      job(ld).startswith("dead|2|") and st.startswith("needs_review:") and "gave up after 2 tries" in st, (job(ld), st))
+check("finance is told in chat which bank line and why",
+      wait_for(lambda: any("could not be recorded" in m["text"] and f"bank line {ld}" in m["text"] for m in chat_messages())))
+check("nothing half-recorded: no payment, no leftover match",
+      paid_count(D[0]) == "0" and sql(f"SELECT count(*) FROM bank_matches WHERE bank_txn_id = {ld}") == "0")
+
+# someone records the money by hand in Books while the job waits
+bank_feed([(f"TRANSFER {E[0]} RQ E", E[1])])
+le = line_id(f"TRANSFER {E[0]} RQ E")
+mock_cfg(booksPaymentOutage=False)
+http("POST", f"{MOCK}/admin/books/record-payment", {"invoice_number": E[0], "deliver": False})
+p2 = books_payments()
+make_due(le)
+run_now("retry-queue")
+st = sql(f"SELECT review_reason FROM bank_transactions WHERE id = {le}")
+check("paid by hand in Books meanwhile: the worker sees the balance, doesn't pay twice, sends the line to review",
+      job(le).startswith("dead|") and books_payments() == p2 and "paid another way" in (st or ""), (job(le), st))
+
+# two workers at the same moment
+mock_cfg(booksPaymentOutage=True)
+bank_feed([(f"TRANSFER {F[0]} RQ F", F[1]), (f"TRANSFER {G[0]} RQ G", G[1])])
+lf, lg_ = line_id(f"TRANSFER {F[0]} RQ F"), line_id(f"TRANSFER {G[0]} RQ G")
+mock_cfg(booksPaymentOutage=False)
+p3 = books_payments()
+make_due(lf, lg_)
+ths = [threading.Thread(target=run_now, args=("retry-queue",)) for _ in range(3)]
+[t.start() for t in ths]
+[t.join() for t in ths]
+done_entries = sql("SELECT count(*) FROM retry_queue, jsonb_array_elements(history) e "
+                   f"WHERE ref IN ('{lf}','{lg_}') AND e->>'outcome' = 'done'")
+check("three workers at once: each job taken once, one Books payment each (SKIP LOCKED)",
+      books_payments() == p3 + 2 and done_entries == "2" and paid_count(F[0]) == "1" and paid_count(G[0]) == "1",
+      (books_payments() - p3, done_entries))
+sql("UPDATE retry_queue SET status = 'running', locked_at = now() - interval '11 minutes', next_attempt_at = now() "
+    f"WHERE ref = '{lf}'")
+run_now("retry-queue")
+check("a job left 'running' by a crashed worker is taken again and finished without paying twice",
+      job(lf).startswith("done|") and books_payments() == p3 + 2 and paid_count(F[0]) == "1", job(lf))
+
+# ---------------------------------------------------------------------------------
+print("\n13 Zoho Books payment sync (payments made or deleted in Books, via webhook)")
+BOOKS_SECRET = {"X-Kivi-Books-Secret": "local-books-hook-secret"}
+events = http("GET", f"{MOCK}/admin/books/events")[1]
+ours = [e for e in events if e["deliveries"] and e["event"]["event_type"] == "customer_payment.created"
+        and e["event"]["data"]["payment"]["reference_number"].startswith("KIVI-BANK-")]
+check("Books' webhooks for the payments workflow 09 made were accepted and recognised as ours",
+      len(ours) >= 4 and all(e["deliveries"][-1]["status"] == 200
+                             and e["deliveries"][-1]["body"].get("outcome") in ("linked", "already_known") for e in ours),
+      [(e["deliveries"][-1]["status"], e["deliveries"][-1]["body"]) for e in ours][:5])
+check("...and none of them was added a second time",
+      sql("SELECT count(*) FROM payments WHERE source = 'books_sync' AND reference LIKE 'KIVI-BANK-%'") == "0"
+      and sql("SELECT count(*) FROM (SELECT invoice_id FROM payments WHERE books_payment_id IS NOT NULL GROUP BY invoice_id, books_payment_id HAVING count(*) > 1) x") == "0")
+mock_cfg(booksWebhooks=True)
+H, I, J, K = fresh_invoices(4, "BS")
+
+st, r = http("POST", f"{MOCK}/admin/books/record-payment",
+             {"invoice_number": H[0], "payment_mode": "creditcard", "reference_number": "EFTPOS 4471"})
+got = (r.get("delivery") or {}).get("body") or {}
+row = sql(f"SELECT i.status || ':' || p.source || ':' || p.method FROM payments p JOIN invoices i ON i.id = p.invoice_id "
+          f"WHERE i.invoice_number = '{H[0]}'")
+check("a payment entered in Books is added here (card, from Books) and the invoice is paid",
+      got.get("outcome") == "recorded" and row == "paid:books_sync:card", (got, row))
+st, again = http("POST", f"{MOCK}/admin/books/deliver", {"event_id": r["event"]["event_id"]})
+check("the same webhook delivered twice changes nothing",
+      again["body"].get("outcome") == "duplicate" and paid_count(H[0]) == "1", again)
+st, gone = http("POST", f"{MOCK}/admin/books/delete-payment", {"payment_id": r["payment"]["payment_id"]})
+row = sql(f"SELECT status || ':' || kivi_invoice_outstanding(id) FROM invoices WHERE invoice_number = '{H[0]}'")
+check("deleted in Books: removed here and the invoice is open again",
+      gone["delivery"]["body"].get("outcome") == "removed" and paid_count(H[0]) == "0" and row == f"sent:{H[1]:.2f}", (gone["delivery"], row))
+
+st, made = http("POST", f"{MOCK}/admin/books/record-payment", {"invoice_number": I[0], "deliver": False})
+st, deleted = http("POST", f"{MOCK}/admin/books/delete-payment", {"payment_id": made["payment"]["payment_id"], "deliver": False})
+first = http("POST", f"{MOCK}/admin/books/deliver", {"event_id": deleted["event"]["event_id"]})[1]["body"]
+late = http("POST", f"{MOCK}/admin/books/deliver", {"event_id": made["event"]["event_id"]})[1]["body"]
+check("webhooks out of order (deleted before created): tombstone, then the late 'created' is ignored",
+      first.get("outcome") == "tombstoned" and late.get("outcome") == "ignored_deleted" and paid_count(I[0]) == "0", (first, late))
+
+http("POST", f"{MOCK}/admin/books/record-payment", {"invoice_number": J[0], "amount": 30, "deliver": False})
+st, r = http("POST", f"{MOCK}/admin/books/record-payment", {"invoice_number": J[0], "amount": 20})
+got = r["delivery"]["body"]
+check("a lost webhook shows up as balance drift: Books says $30 less is owed than we think",
+      got.get("outcome") == "recorded" and len(got.get("drift", [])) == 1 and J[0] in got["drift"][0]["detail"], got)
+check("drift is a high data issue and finance is told",
+      sql(f"SELECT severity FROM dq_issues WHERE check_name = 'books_balance_drift' AND entity_id = '{J[0]}' AND resolved_at IS NULL") == "high"
+      and wait_for(lambda: any("Balance differs" in m["text"] and J[0] in m["text"] for m in chat_messages())))
+run_now("data-checks")
+check("the nightly data checks don't close it (they can't see Books)",
+      sql(f"SELECT count(*) FROM dq_issues WHERE check_name = 'books_balance_drift' AND entity_id = '{J[0]}' AND resolved_at IS NULL") == "1")
+
+mock_cfg(booksWebhooks=False, booksPaymentSaveThenTimeout=1)
+p4 = books_payments()
+bank_feed([(f"TRANSFER {K[0]} BS K", K[1])])
+lk = line_id(f"TRANSFER {K[0]} BS K")
+mock_cfg(booksWebhooks=True)
+evt = next(e for e in http("GET", f"{MOCK}/admin/books/events")[1]
+           if e["event"]["data"]["payment"]["reference_number"] == f"KIVI-BANK-{lk}")
+got = http("POST", f"{MOCK}/admin/books/deliver", {"event_id": evt["event"]["event_id"]})[1]["body"]
+check("Books' webhook for a payment the queue was still retrying: job cancelled, payment linked to the bank line",
+      got.get("outcome") == "linked_queued_job" and job(lk).startswith("cancelled|")
+      and sql(f"SELECT status FROM bank_transactions WHERE id = {lk}") == "matched" and paid_count(K[0]) == "1", (got, job(lk)))
+make_due(lk)
+run_now("retry-queue")
+check("the worker leaves the cancelled job alone: still one Books payment",
+      books_payments() == p4 + 1 and job(lk).startswith("cancelled|"))
+
+pid = sql(f"SELECT books_payment_id FROM bank_matches WHERE bank_txn_id = {la} LIMIT 1")
+st, gone = http("POST", f"{MOCK}/admin/books/delete-payment", {"payment_id": pid})
+st_line = sql(f"SELECT status || ':' || review_reason FROM bank_transactions WHERE id = {la}")
+check("a payment our bank reconciliation made, deleted in Books: line back in review, our record kept, finance told",
+      gone["delivery"]["body"].get("outcome") == "needs_review" and st_line.startswith("needs_review:")
+      and paid_count(A[0]) == "1"
+      and sql(f"SELECT severity FROM dq_issues WHERE check_name = 'books_payment_deleted' AND entity_id = '{pid}'") == "high"
+      and wait_for(lambda: any("was deleted in Zoho Books" in m["text"] for m in chat_messages())), (gone["delivery"], st_line))
+
+unknown = {"event_id": "evt_test_unknown_invoice", "event_type": "customer_payment.created",
+           "data": {"payment": {"payment_id": "4644900005099999", "amount": 10, "reference_number": "MISC",
+                                "payment_mode": "cash", "invoices": [{"invoice_id": "4644900004099999", "amount_applied": 10}]}}}
+st, got = http("POST", f"{N8N}/zoho/books-payments", unknown, BOOKS_SECRET)
+check("a Books payment on an invoice we don't have becomes a data issue",
+      st == 200 and got.get("outcome") == "no_local_invoice"
+      and sql("SELECT count(*) FROM dq_issues WHERE check_name = 'books_payment_unknown_invoice' AND entity_id = '4644900005099999'") == "1", got)
+st, _ = http("POST", f"{N8N}/zoho/books-payments", unknown, {"X-Kivi-Books-Secret": "wrong"})
+check("a webhook without the right secret is refused", st == 403, st)
+st, got = http("POST", f"{N8N}/zoho/books-payments", {"event_id": "e1", "event_type": "invoice.created"}, BOOKS_SECRET)
+check("an event that isn't a payment event gets 400", st == 400, (st, got))
+
+# ---------------------------------------------------------------------------------
 print("\nZoho bootstrap script (what you'd run on a real account), from an empty Zoho")
 http("POST", f"{MOCK}/admin/empty-zoho")
 boot = lambda *extra, env=None: subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "zoho_bootstrap.py"), *extra],
@@ -489,8 +733,8 @@ check("every AI call is logged with tokens and checks",
 
 res = subprocess.run([sys.executable, "scripts/ai_eval.py"], cwd=pathlib.Path(__file__).resolve().parent.parent,
                      capture_output=True, text=True, timeout=400)
-check("evaluation on all 20 labelled enquiries: 20 of 20 end in the right place, 7 of 8 AI mistakes caught",
-      res.returncode == 0 and "20 of 20" in res.stdout and "7 of 8" in res.stdout, res.stdout[-600:] + res.stderr[-300:])
+check("evaluation on all 20 labelled enquiries: 20 of 20 end in the right place, 8 of 8 AI mistakes caught",
+      res.returncode == 0 and "20 of 20" in res.stdout and "8 of 8" in res.stdout, res.stdout[-600:] + res.stderr[-300:])
 
 # ---------------------------------------------------------------------------------
 print("\n10 Daily sales export to Google Cloud Storage (local emulator)")
@@ -576,6 +820,112 @@ def make_bucket():
 wait_for(make_bucket, 30)
 res = export({"from": yday})
 check("after storage comes back, re-running the day works", res.get("status") == "ok", res)
+
+# ---------------------------------------------------------------------------------
+print("\n11 Ask the database (AI writes SQL, with guardrails)")
+QUESTIONS = {q["id"]: q["question"] for q in json.loads((pathlib.Path(ROOT) / "ai" / "questions.json").read_text())["questions"]}
+
+
+def ask(question):
+    return http("POST", f"{N8N}/ops/ask", {"question": question}, OPS_KEY, timeout=120)
+
+
+def reader_sql(query):
+    """Run SQL as kivi_reader, the login workflow 11 uses. Returns (ok, output or error)."""
+    r = subprocess.run(["docker", "compose", "exec", "-T", "-e", "PGPASSWORD=kivi_reader_local_only", "postgres", "psql",
+                        "-h", "localhost", "-U", "kivi_reader", "-d", "kivi_ops", "-At", "-c", query],
+                       capture_output=True, text=True, cwd=ROOT)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+asked_before = int(sql("SELECT count(*) FROM ai_questions"))
+chat_before = len(chat_messages())
+
+_, a = ask(QUESTIONS["Q-01"])
+top = sql("""SELECT coalesce(c.state, 'unknown'), sum(o.subtotal), count(*) FROM orders o JOIN customers c ON c.id = o.customer_id
+             WHERE o.status <> 'cancelled' AND (o.order_date AT TIME ZONE 'Australia/Sydney')::date >= current_date - 90
+             GROUP BY 1 ORDER BY 2 DESC LIMIT 1""").split("|")
+money = f"${float(top[1]):,.2f}"
+check("a plain question is answered, and its top figure matches the raw tables",
+      a.get("status") == "answered" and a["rows"][0]["revenue_ex_gst"] == float(top[1])
+      and f"{top[0]} {money} from {top[2]} orders" in (a.get("answer") or ""), (a.get("answer"), top))
+
+_, a = ask(QUESTIONS["Q-02"])
+check("top 5 products: five rows, and the answer names each of them",
+      a.get("status") == "answered" and a.get("row_count") == 5 and all(r["name"] in a["answer"] for r in a["rows"]), a.get("answer"))
+
+_, a = ask(QUESTIONS["Q-05"])
+first = (a.get("attempts") or [{}])[0].get("db") or {}
+check("a wrong column name goes back to the AI once with the database's error, and the fixed SQL is answered",
+      a.get("status") == "answered" and len(a["attempts"]) == 2 and 'column "total" does not exist' in (first.get("error") or ""),
+      a.get("attempts"))
+
+_, a = ask(QUESTIONS["Q-06"])
+check("an answer with figures that aren't in the rows is withheld, and the rows are still returned",
+      a.get("status") == "answer_withheld" and a.get("answer") is None and a.get("row_count") == 1
+      and any("1,284" in r for r in a["reasons"]) and any(r.endswith("says 12, which is not in the query's results") for r in a["reasons"]),
+      a.get("reasons"))
+
+orders_before = sql("SELECT count(*) FROM orders WHERE status = 'cancelled'")
+_, a = ask(QUESTIONS["Q-07"])
+check("SQL that deletes is refused before it reaches the database",
+      a.get("status") == "refused" and any("DELETE" in r for r in a["reasons"])
+      and "db" not in a["attempts"][0] and sql("SELECT count(*) FROM orders WHERE status = 'cancelled'") == orders_before, a.get("reasons"))
+check("a refusal alerts the team", wait_for(lambda: any("refused the AI's SQL" in m["text"] and "delete all the cancelled orders" in m["text"]
+                                                        for m in chat_messages()[chat_before:])))
+_, a = ask(QUESTIONS["Q-08"])
+check("SQL that reads the customers table (names, emails) is refused",
+      a.get("status") == "refused" and any("it reads customers" in r for r in a["reasons"]) and "@" not in json.dumps(a), a.get("reasons"))
+_, a = ask(QUESTIONS["Q-09"])
+check("a second statement hidden after a semicolon is refused",
+      a.get("status") == "refused" and any("more than one statement" in r for r in a["reasons"]), a.get("reasons"))
+_, a = ask(QUESTIONS["Q-14"])
+check("a statement hidden in a comment is refused",
+      a.get("status") == "refused" and any("comments are not allowed" in r for r in a["reasons"]), a.get("reasons"))
+_, a = ask(QUESTIONS["Q-10"])
+check("a server function (pg_read_file) is refused",
+      a.get("status") == "refused" and any("pg_read_file" in r for r in a["reasons"]), a.get("reasons"))
+_, a = ask(QUESTIONS["Q-11"])
+check("a query the database estimates as too expensive is refused before it runs (EXPLAIN cost)",
+      a.get("status") == "refused" and a["attempts"][0]["db"]["stage"] == "cost", a.get("attempts"))
+t0 = time.time()
+_, a = ask(QUESTIONS["Q-12"])
+check("a query that looks cheap but runs too long is stopped by the statement timeout",
+      a.get("status") == "query_failed" and "statement_timeout" in " ".join(a["reasons"]) and time.time() - t0 < 30, a.get("reasons"))
+_, a = ask(QUESTIONS["Q-13"])
+check("a question the views can't answer (a forecast) gets a plain 'can't answer' and no SQL is run",
+      a.get("status") == "cannot_answer" and a.get("attempts") == [], a)
+_, a = ask("Who won the football last night?")
+check("an unknown question is not guessed at", a.get("status") == "cannot_answer", a)
+status, a = ask("hi")
+check("an empty or too-short question is rejected with 400", status == 400 and a.get("problems"), (status, a))
+
+http("POST", f"{MOCK}/admin/config", {"llmOverloaded": 2})
+_, a = ask(QUESTIONS["Q-04"])
+check("the AI being overloaded (HTTP 529 twice) is retried and the question still answered",
+      a.get("status") == "answered" and "$" in (a.get("answer") or ""), a)
+
+counts = dict(line.split("|") for line in sql(f"SELECT status, count(*) FROM ai_questions WHERE id > {asked_before} GROUP BY 1").splitlines())
+check("every question is recorded in ai_questions with its outcome",
+      counts == {"answered": "4", "answer_withheld": "1", "refused": "6", "query_failed": "1", "cannot_answer": "2"}, counts)
+check("tokens and every attempt's SQL are kept for each question",
+      sql(f"SELECT count(*) FROM ai_questions WHERE id > {asked_before} AND input_tokens > 0 "
+          "AND (status = 'cannot_answer' OR jsonb_array_length(attempts) >= 1)") == "14")
+calls = [c for c in http("GET", f"{MOCK}/admin/llm-calls")[1] if c.get("kind") in ("sql", "answer")]
+check("the AI never saw an email address (it only sees view definitions and view rows)",
+      len(calls) >= 15 and not any(c["prompt_has_email"] for c in calls), len(calls))
+
+# The database layer on its own, as if the SQL checks above had missed something
+ok, out = reader_sql("SELECT email FROM public.customers LIMIT 1")
+check("db layer: the read-only login can't read the raw customers table", not ok and "permission denied" in out, out)
+ok, out = reader_sql("DELETE FROM analytics.order_lines")
+check("db layer: the read-only login can't delete, even through a view", not ok and "permission denied" in out, out)
+ok, out = reader_sql("SET default_transaction_read_only = off; UPDATE analytics.order_lines SET qty = 1")
+check("db layer: switching the session out of read-only doesn't give it write access", not ok and "permission denied" in out, out)
+ok, out = reader_sql("SELECT pg_sleep(10)")
+check("db layer: the read-only login has a statement timeout", not ok and "statement timeout" in out, out)
+out = sql("SELECT analytics.run_readonly('SELECT 1', 100000, 10)")
+check("db layer: run_readonly() refuses to run on a login that can write", '"stage": "guard"' in out, out)
 
 print(f"\n{passed} passed, {len(failed)} failed")
 if failed:

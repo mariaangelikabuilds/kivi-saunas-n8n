@@ -484,7 +484,7 @@
     "confidence": "high"
    },
    "expected": {
-    "outcome": "auto_quoted",
+    "outcome": "needs_review",
     "intent": "quote_request",
     "items": [
      {
@@ -501,7 +501,7 @@
     "heater_kw": null,
     "sauna_people": null,
     "ai_mistake": "items",
-    "why": "The AI quoted one bucket set instead of two. The checks can't see this: a known gap."
+    "why": "The AI quoted one bucket set instead of two, and quoted only \"the bucket and ladle sets\" as evidence. Caught by reading the words just before the evidence (\"quote two of\")."
    }
   },
   {

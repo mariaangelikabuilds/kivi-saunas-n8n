@@ -127,9 +127,12 @@ BEGIN
     ON CONFLICT ON CONSTRAINT dq_issues_check_name_entity_entity_id_key
     DO UPDATE SET last_seen = run_started, detail = EXCLUDED.detail, resolved_at = NULL;
 
-    -- anything open that wasn't seen this run has been fixed
+    -- anything open that wasn't seen this run has been fixed. Issues found from Zoho Books
+    -- events (books_*, workflow 13) aren't re-checked here, so they stay open until a person
+    -- or a later event resolves them.
     UPDATE dq_issues d SET resolved_at = run_started
-    WHERE d.resolved_at IS NULL AND d.last_seen < run_started;
+    WHERE d.resolved_at IS NULL AND d.last_seen < run_started
+      AND d.check_name NOT LIKE 'books\_%';
 
     RETURN QUERY
     SELECT d.check_name, max(d.severity),

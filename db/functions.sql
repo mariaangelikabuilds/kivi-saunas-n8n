@@ -497,38 +497,292 @@ BEGIN
     JOIN bank_transactions b ON b.id = m.bank_txn_id
     JOIN invoices i ON i.id = m.invoice_id
     WHERE m.payment_id IS NULL
+      AND b.status = 'matched'          -- a queued line belongs to the retry queue (workflow 12)
     ORDER BY b.statement_date, b.id, i.id;
 END;
 $$;
 
--- Save what Zoho Books said for each matched bank line. Recorded: a payment row per invoice
--- and the invoice marked paid once nothing is owed. Refused: the match is undone and the
--- line goes to review with Books' reason, so it is never half-recorded.
-CREATE OR REPLACE FUNCTION kivi_record_bank_payments(p jsonb)
-RETURNS TABLE (recorded int, refused int, amount_recorded numeric)
+-- Save what Zoho Books said for each matched bank line (workflows 09, 12 and 13 all use it).
+--   recorded: a payment row per invoice, linked to the Books payment, and the invoice marked
+--             paid once nothing is owed. Safe to run twice for the same Books payment.
+--   queued:   Books didn't answer (5xx, 429, timeout). The call goes to the retry queue and the
+--             line waits as 'queued'; workflow 12 replays it.
+--   anything else (refused, gave up): the match is undone and the line goes to review with
+--             the reason, so it is never half-recorded.
+DROP FUNCTION IF EXISTS kivi_record_bank_payments(jsonb);
+CREATE FUNCTION kivi_record_bank_payments(p jsonb)
+RETURNS TABLE (recorded int, refused int, queued int, amount_recorded numeric)
 LANGUAGE plpgsql AS $$
-DECLARE r jsonb; m record; v_pay int; v_rec int := 0; v_ref int := 0; v_amt numeric := 0;
+DECLARE r jsonb; m record; v_id int; v_pay int; v_rec int := 0; v_ref int := 0; v_q int := 0; v_amt numeric := 0;
 BEGIN
     FOR r IN SELECT * FROM jsonb_array_elements(p) LOOP
+        v_id := (r->>'bank_txn_id')::int;
         IF r->>'outcome' = 'recorded' THEN
-            FOR m IN SELECT * FROM bank_matches WHERE bank_txn_id = (r->>'bank_txn_id')::int AND payment_id IS NULL LOOP
-                INSERT INTO payments (invoice_id, amount, method, reference, paid_at)
-                VALUES (m.invoice_id, m.amount, 'bank_transfer', r->>'reference', (r->>'statement_date')::date)
+            FOR m IN SELECT * FROM bank_matches WHERE bank_txn_id = v_id AND payment_id IS NULL FOR UPDATE LOOP
+                v_pay := NULL;
+                INSERT INTO payments (invoice_id, amount, method, reference, paid_at, source, books_payment_id)
+                VALUES (m.invoice_id, m.amount, 'bank_transfer', r->>'reference', (r->>'statement_date')::date,
+                        'bank_recon', r->>'books_payment_id')
+                ON CONFLICT (books_payment_id, invoice_id) WHERE books_payment_id IS NOT NULL DO NOTHING
                 RETURNING id INTO v_pay;
+                IF v_pay IS NULL THEN   -- already saved (e.g. Books' webhook got here first)
+                    SELECT id INTO v_pay FROM payments
+                    WHERE books_payment_id = r->>'books_payment_id' AND invoice_id = m.invoice_id;
+                END IF;
                 UPDATE bank_matches SET payment_id = v_pay, books_payment_id = r->>'books_payment_id' WHERE id = m.id;
             END LOOP;
 
             UPDATE invoices i SET status = CASE WHEN kivi_invoice_outstanding(i.id) <= 0 THEN 'paid' ELSE 'sent' END
-            WHERE i.id IN (SELECT invoice_id FROM bank_matches WHERE bank_txn_id = (r->>'bank_txn_id')::int);
+            WHERE i.id IN (SELECT invoice_id FROM bank_matches WHERE bank_txn_id = v_id);
+            UPDATE bank_transactions SET status = 'matched', review_reason = NULL WHERE id = v_id AND status = 'queued';
             v_rec := v_rec + 1;
             v_amt := v_amt + (r->>'amount')::numeric;
+        ELSIF r->>'outcome' = 'queued' THEN
+            -- Books' own webhook may already have told us this payment landed (workflow 13)
+            IF NOT EXISTS (SELECT 1 FROM bank_matches WHERE bank_txn_id = v_id AND payment_id IS NULL) THEN
+                v_rec := v_rec + 1;
+                v_amt := v_amt + (r->>'amount')::numeric;
+                CONTINUE;
+            END IF;
+            INSERT INTO retry_queue (kind, idempotency_key, payload, ref, attempts, next_attempt_at, last_status, last_error, history)
+            VALUES ('books_payment', 'books_payment:bank_txn:' || v_id, r->'job', v_id::text, 1,
+                    now() + kivi_retry_delay(1, (r->>'retry_after')::numeric),
+                    (r->>'http_status')::int, r->>'error',
+                    jsonb_build_array(jsonb_build_object('attempt', 1, 'at', now(), 'by', 'workflow 09',
+                                                         'http_status', (r->>'http_status')::int, 'error', r->>'error')))
+            ON CONFLICT (idempotency_key) DO UPDATE   -- a line that gave up before and was sent again
+                SET status = 'pending', attempts = 1, payload = EXCLUDED.payload, next_attempt_at = EXCLUDED.next_attempt_at,
+                    last_status = EXCLUDED.last_status, last_error = EXCLUDED.last_error,
+                    history = retry_queue.history || EXCLUDED.history, finished_at = NULL, result = NULL
+                WHERE retry_queue.status IN ('dead', 'cancelled');
+            UPDATE bank_transactions
+            SET status = 'queued', review_reason = 'Zoho Books didn''t answer (' || (r->>'error') || '); retrying automatically'
+            WHERE id = v_id;
+            v_q := v_q + 1;
         ELSE
-            DELETE FROM bank_matches WHERE bank_txn_id = (r->>'bank_txn_id')::int AND payment_id IS NULL;
-            UPDATE bank_transactions SET status = 'needs_review', review_reason = 'Zoho Books refused the payment: ' || (r->>'error')
-            WHERE id = (r->>'bank_txn_id')::int;
+            DELETE FROM bank_matches WHERE bank_txn_id = v_id AND payment_id IS NULL;
+            UPDATE bank_transactions
+            SET status = 'needs_review',
+                review_reason = coalesce(r->>'review_reason', 'Zoho Books refused the payment: ' || (r->>'error'))
+            WHERE id = v_id;
             v_ref := v_ref + 1;
         END IF;
     END LOOP;
-    RETURN QUERY SELECT v_rec, v_ref, v_amt;
+    RETURN QUERY SELECT v_rec, v_ref, v_q, v_amt;
+END;
+$$;
+
+
+-- =====================================================================================
+-- Retry queue (workflow 12)
+-- =====================================================================================
+-- How long to wait before the next try: 60 s doubling each try, capped at 6 hours, with
+-- +/-20% jitter so jobs that failed together don't all retry together. If the API sent
+-- Retry-After and it is longer, that wins.
+CREATE OR REPLACE FUNCTION kivi_retry_delay(p_attempts int, p_retry_after numeric DEFAULT NULL)
+RETURNS interval LANGUAGE sql VOLATILE AS $$
+    SELECT make_interval(secs => greatest(
+             least(60 * power(2, greatest(p_attempts, 1) - 1), 21600) * (0.8 + random() * 0.4),
+             coalesce(p_retry_after, 0)))::interval
+$$;
+
+-- Take up to p_limit jobs that are due. FOR UPDATE SKIP LOCKED means two workers running at
+-- the same moment never take the same job. A job left 'running' for 10 minutes (the worker
+-- died mid-call) is taken again; the replay checks Books first, so that can't pay twice.
+CREATE OR REPLACE FUNCTION kivi_claim_retry_jobs(p_limit int DEFAULT 20)
+RETURNS SETOF retry_queue LANGUAGE sql AS $$
+    UPDATE retry_queue q SET status = 'running', locked_at = now()
+    WHERE q.id IN (SELECT id FROM retry_queue
+                   WHERE (status = 'pending' AND next_attempt_at <= now())
+                      OR (status = 'running' AND locked_at < now() - interval '10 minutes')
+                   ORDER BY next_attempt_at, id
+                   LIMIT p_limit
+                   FOR UPDATE SKIP LOCKED)
+    RETURNING q.*
+$$;
+
+-- Save what workflow 12 found for each job: done (record the payment locally), retry (back
+-- off and wait), or dead (4xx, a changed balance, or out of tries: the bank line goes to review).
+CREATE OR REPLACE FUNCTION kivi_finish_retry_jobs(p jsonb)
+RETURNS TABLE (done int, retrying int, dead int, dead_jobs jsonb)
+LANGUAGE plpgsql AS $$
+DECLARE r jsonb; j retry_queue; v_att int; v_entry jsonb; v_reason text;
+        v_done int := 0; v_retry int := 0; v_dead int := 0; v_dead_jobs jsonb := '[]';
+BEGIN
+    FOR r IN SELECT * FROM jsonb_array_elements(p) LOOP
+        SELECT * INTO j FROM retry_queue WHERE id = (r->>'job_id')::bigint FOR UPDATE;
+        -- cancelled meanwhile (Books' webhook said the payment landed) or finished by another worker
+        CONTINUE WHEN NOT FOUND OR j.status <> 'running';
+        v_att := j.attempts + 1;
+        v_entry := jsonb_strip_nulls(jsonb_build_object('attempt', v_att, 'at', now(), 'by', 'workflow 12',
+                     'outcome', r->>'outcome', 'http_status', (r->>'http_status')::int, 'error', r->>'error', 'note', r->>'note'));
+
+        IF r->>'outcome' = 'done' THEN
+            UPDATE retry_queue SET status = 'done', attempts = v_att, locked_at = NULL, finished_at = now(),
+                   last_status = (r->>'http_status')::int, result = r, history = history || v_entry
+            WHERE id = j.id;
+            PERFORM kivi_record_bank_payments(jsonb_build_array(jsonb_build_object(
+                'bank_txn_id', j.payload->'bank_txn_id', 'outcome', 'recorded', 'books_payment_id', r->>'books_payment_id',
+                'reference', j.payload->>'reference', 'statement_date', j.payload->>'statement_date', 'amount', j.payload->'amount')));
+            v_done := v_done + 1;
+        ELSIF r->>'outcome' = 'retry' AND v_att < j.max_attempts THEN
+            UPDATE retry_queue SET status = 'pending', attempts = v_att, locked_at = NULL,
+                   next_attempt_at = now() + kivi_retry_delay(v_att, (r->>'retry_after')::numeric),
+                   last_status = (r->>'http_status')::int, last_error = r->>'error', history = history || v_entry
+            WHERE id = j.id;
+            v_retry := v_retry + 1;
+        ELSE
+            v_reason := CASE WHEN r->>'outcome' = 'retry'
+                             THEN format('Zoho Books payment gave up after %s tries (last: %s)', v_att, r->>'error')
+                             ELSE 'Zoho Books payment could not be retried: ' || (r->>'error') END;
+            UPDATE retry_queue SET status = 'dead', attempts = v_att, locked_at = NULL, finished_at = now(),
+                   last_status = (r->>'http_status')::int, last_error = r->>'error', history = history || v_entry
+            WHERE id = j.id;
+            PERFORM kivi_record_bank_payments(jsonb_build_array(jsonb_build_object(
+                'bank_txn_id', j.payload->'bank_txn_id', 'outcome', 'dead', 'review_reason', v_reason)));
+            v_dead := v_dead + 1;
+            v_dead_jobs := v_dead_jobs || jsonb_build_object('job_id', j.id, 'bank_txn_id', j.payload->'bank_txn_id',
+                                                             'reference', j.payload->>'reference', 'amount', j.payload->'amount',
+                                                             'attempts', v_att, 'reason', v_reason);
+        END IF;
+    END LOOP;
+    RETURN QUERY SELECT v_done, v_retry, v_dead, v_dead_jobs;
+END;
+$$;
+
+-- =====================================================================================
+-- Zoho Books sync back (workflow 13)
+-- =====================================================================================
+-- Apply one Books webhook event about a customer payment. Returns what it did, plus the
+-- invoices it touched so workflow 13 can compare their balance with Books.
+--   * each event is applied once (webhook_events), so a redelivered webhook changes nothing
+--   * our own payments (reference KIVI-BANK-<line>) are linked, not added again; if the retry
+--     queue is still trying to make that payment, the job is cancelled: Books already has it
+--   * a payment someone entered in Books is added locally (source 'books_sync')
+--   * a delete removes only payments that came from Books; deleting one our bank
+--     reconciliation made sends the bank line to review instead of quietly undoing it
+--   * "deleted" arriving before "created" leaves a tombstone, so the late "created" is ignored
+CREATE OR REPLACE FUNCTION kivi_apply_books_payment_event(e jsonb)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+    pay      jsonb := e->'data'->'payment';
+    v_pid    text := e->'data'->'payment'->>'payment_id';
+    v_type   text := e->>'event_type';
+    v_line   int;
+    v_bank   bank_transactions;
+    v_job    retry_queue;
+    v_inv    invoices;
+    a        jsonb;
+    v_method text;
+    v_ids    int[] := '{}';
+    v_n      int := 0;
+    v_unknown text[] := '{}';
+    v_out    jsonb;
+BEGIN
+    IF v_pid IS NULL OR e->>'event_id' IS NULL
+       OR v_type NOT IN ('customer_payment.created', 'customer_payment.deleted') THEN
+        RETURN jsonb_build_object('outcome', 'invalid', 'detail', 'need event_id, a customer_payment event_type and data.payment.payment_id');
+    END IF;
+    INSERT INTO webhook_events (source, idempotency_key, payload) VALUES ('zoho_books', e->>'event_id', e)
+    ON CONFLICT (source, idempotency_key) DO NOTHING;
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object('outcome', 'duplicate', 'detail', 'this event was already applied', 'books_payment_id', v_pid);
+    END IF;
+    -- one event at a time per payment, so "created" and "deleted" racing each other stay in order
+    PERFORM pg_advisory_xact_lock(hashtext('books_payment:' || v_pid));
+
+    IF v_type = 'customer_payment.created' THEN
+        IF EXISTS (SELECT 1 FROM books_deleted_payments WHERE books_payment_id = v_pid) THEN
+            RETURN jsonb_build_object('outcome', 'ignored_deleted', 'books_payment_id', v_pid,
+                                      'detail', 'Books already told us this payment was deleted');
+        END IF;
+        IF EXISTS (SELECT 1 FROM payments WHERE books_payment_id = v_pid)
+           OR EXISTS (SELECT 1 FROM bank_matches WHERE books_payment_id = v_pid) THEN
+            RETURN jsonb_build_object('outcome', 'already_known', 'books_payment_id', v_pid);
+        END IF;
+
+        -- one of ours: workflows 09/12 put KIVI-BANK-<bank line id> in the reference
+        v_line := substring(pay->>'reference_number' FROM '^KIVI-BANK-(\d+)$')::int;
+        IF v_line IS NOT NULL THEN
+            SELECT * INTO v_bank FROM bank_transactions WHERE id = v_line;
+            IF FOUND AND v_bank.amount = (pay->>'amount')::numeric
+               AND EXISTS (SELECT 1 FROM bank_matches WHERE bank_txn_id = v_line AND payment_id IS NULL) THEN
+                SELECT * INTO v_job FROM retry_queue
+                WHERE kind = 'books_payment' AND ref = v_line::text AND status IN ('pending', 'running') FOR UPDATE;
+                PERFORM kivi_record_bank_payments(jsonb_build_array(jsonb_build_object(
+                    'bank_txn_id', v_line, 'outcome', 'recorded', 'books_payment_id', v_pid,
+                    'reference', pay->>'reference_number', 'statement_date', v_bank.statement_date, 'amount', v_bank.amount)));
+                IF v_job.id IS NOT NULL THEN
+                    UPDATE retry_queue
+                    SET status = 'cancelled', locked_at = NULL, finished_at = now(),
+                        result = jsonb_build_object('books_payment_id', v_pid,
+                                                    'note', 'Zoho Books reported the payment, so an earlier try had landed'),
+                        history = history || jsonb_build_object('at', now(), 'by', 'workflow 13', 'outcome', 'cancelled',
+                                                                'note', 'Books webhook: payment ' || v_pid || ' exists')
+                    WHERE id = v_job.id;
+                END IF;
+                RETURN jsonb_build_object('outcome', CASE WHEN v_job.id IS NULL THEN 'linked' ELSE 'linked_queued_job' END,
+                                          'books_payment_id', v_pid, 'bank_txn_id', v_line, 'job_id', v_job.id,
+                                          'invoices', (SELECT jsonb_agg(jsonb_build_object('invoice_id', i.id, 'invoice_number', i.invoice_number,
+                                                          'books_invoice_id', i.books_invoice_id, 'local_balance', kivi_invoice_outstanding(i.id)))
+                                                       FROM invoices i JOIN bank_matches m ON m.invoice_id = i.id WHERE m.bank_txn_id = v_line));
+            END IF;
+            -- a KIVI-BANK reference we can't match: treat it as entered by hand, and say so
+        END IF;
+
+        -- entered in Books by a person
+        v_method := CASE lower(replace(coalesce(pay->>'payment_mode', ''), ' ', ''))
+                        WHEN 'banktransfer' THEN 'bank_transfer' WHEN 'creditcard' THEN 'card' ELSE 'other' END;
+        FOR a IN SELECT * FROM jsonb_array_elements(coalesce(pay->'invoices', '[]'::jsonb)) LOOP
+            SELECT * INTO v_inv FROM invoices WHERE books_invoice_id = a->>'invoice_id';
+            IF NOT FOUND THEN
+                v_unknown := v_unknown || (a->>'invoice_id');
+                CONTINUE;
+            END IF;
+            INSERT INTO payments (invoice_id, amount, method, reference, paid_at, source, books_payment_id)
+            VALUES (v_inv.id, (a->>'amount_applied')::numeric, v_method, pay->>'reference_number',
+                    coalesce((pay->>'date')::date, now()), 'books_sync', v_pid)
+            ON CONFLICT (books_payment_id, invoice_id) WHERE books_payment_id IS NOT NULL DO NOTHING;
+            v_ids := v_ids || v_inv.id;
+            v_n := v_n + 1;
+        END LOOP;
+        UPDATE invoices i SET status = CASE WHEN kivi_invoice_outstanding(i.id) <= 0 THEN 'paid' ELSE 'sent' END
+        WHERE i.id = ANY (v_ids) AND i.status <> 'void';
+        IF cardinality(v_unknown) > 0 THEN
+            INSERT INTO dq_issues (check_name, entity, entity_id, severity, detail)
+            VALUES ('books_payment_unknown_invoice', 'books_payment', v_pid, 'medium',
+                    format('Zoho Books payment %s (ref %s) is applied to invoice(s) we don''t have: %s',
+                           v_pid, coalesce(pay->>'reference_number', 'none'), array_to_string(v_unknown, ', ')))
+            ON CONFLICT (check_name, entity, entity_id) DO UPDATE SET last_seen = now(), detail = EXCLUDED.detail, resolved_at = NULL;
+        END IF;
+        v_out := jsonb_build_object('outcome', CASE WHEN v_n = 0 THEN 'no_local_invoice' ELSE 'recorded' END,
+                                    'books_payment_id', v_pid, 'payments_added', v_n, 'unknown_invoices', to_jsonb(v_unknown),
+                                    'kivi_reference_unmatched', v_line IS NOT NULL);
+    ELSE
+        INSERT INTO books_deleted_payments (books_payment_id, event_id) VALUES (v_pid, e->>'event_id') ON CONFLICT DO NOTHING;
+        IF EXISTS (SELECT 1 FROM payments WHERE books_payment_id = v_pid AND source <> 'books_sync') THEN
+            UPDATE bank_transactions
+            SET status = 'needs_review',
+                review_reason = 'Its payment (' || v_pid || ') was deleted in Zoho Books: record it again there or explain why'
+            WHERE id IN (SELECT bank_txn_id FROM bank_matches WHERE books_payment_id = v_pid);
+            INSERT INTO dq_issues (check_name, entity, entity_id, severity, detail)
+            VALUES ('books_payment_deleted', 'books_payment', v_pid, 'high',
+                    'A payment our bank reconciliation recorded was deleted in Zoho Books; our records still have it')
+            ON CONFLICT (check_name, entity, entity_id) DO UPDATE SET last_seen = now(), resolved_at = NULL;
+            RETURN jsonb_build_object('outcome', 'needs_review', 'books_payment_id', v_pid,
+                                      'detail', 'deleted in Books but it came from our bank reconciliation');
+        END IF;
+        WITH gone AS (DELETE FROM payments WHERE books_payment_id = v_pid AND source = 'books_sync' RETURNING invoice_id)
+        SELECT coalesce(array_agg(invoice_id), '{}'), count(*) INTO v_ids, v_n FROM gone;
+        UPDATE invoices i SET status = CASE WHEN kivi_invoice_outstanding(i.id) <= 0 THEN 'paid' ELSE 'sent' END
+        WHERE i.id = ANY (v_ids) AND i.status <> 'void';
+        v_out := jsonb_build_object('outcome', CASE WHEN v_n = 0 THEN 'tombstoned' ELSE 'removed' END,
+                                    'books_payment_id', v_pid, 'payments_removed', v_n);
+    END IF;
+
+    RETURN v_out || jsonb_build_object('invoices', coalesce((
+        SELECT jsonb_agg(jsonb_build_object('invoice_id', i.id, 'invoice_number', i.invoice_number,
+                                            'books_invoice_id', i.books_invoice_id, 'local_balance', kivi_invoice_outstanding(i.id)))
+        FROM invoices i WHERE i.id = ANY (v_ids)), '[]'::jsonb));
 END;
 $$;

@@ -27,6 +27,9 @@ real Google Cloud bucket ([docs/google-cloud.md](docs/google-cloud.md)).
 | 08 AI enquiry triage | Claude reads free-text enquiries; code checks every answer before a lead and a draft quote are made |
 | 09 Bank reconciliation | Matches the bank statement to invoices in SQL, records the payments in Zoho Books, explains the rest |
 | 10 Daily sales export to Google Cloud | Signs in as a Google service account and writes each day's sales to Cloud Storage for BigQuery |
+| 11 Ask the database | Answers plain-English questions: the AI writes SQL, which is checked and run read-only on reporting views with no personal details |
+| 12 Retry queue | Retries Zoho Books payments that failed, with backoff, without ever paying twice; gives up to a person after 8 tries |
+| 13 Zoho Books payment sync | Takes Books' webhooks for payments made or deleted in Books, keeps our records in line and reports balance drift |
 | 00 Error handler | Any failure in any workflow is logged and posted to chat |
 | 90 Zoho access token | Shared OAuth token cache and refresh for the Zoho workflows |
 
@@ -76,6 +79,13 @@ python3 -c "import json;print(json.dumps({'csv':open('/tmp/statement.csv').read(
 # export yesterday's sales to the Cloud Storage emulator (or send {"from":"YYYY-MM-DD","to":"YYYY-MM-DD"})
 curl -s -X POST localhost:5678/webhook/ops/run/gcs-export -H 'X-Kivi-Ops-Key: local-ops-key'
 
+# ask the database a question (the mock AI knows the 14 questions in ai/questions.json)
+curl -s -X POST localhost:5678/webhook/ops/ask -H 'Content-Type: application/json' \
+     -H 'X-Kivi-Ops-Key: local-ops-key' -d '{"question":"Which products are below their reorder point right now?"}'
+
+# replay Zoho Books payments that failed (also runs every 5 minutes)
+curl -s -X POST localhost:5678/webhook/ops/run/retry-queue -H 'X-Kivi-Ops-Key: local-ops-key'
+
 # what the team chat received
 curl -s localhost:8080/chat/messages
 ```
@@ -88,7 +98,7 @@ cp .env.zoho.example .env.zoho    # fill in your Zoho client, refresh token and 
 python3 scripts/zoho_bootstrap.py --env-file .env.zoho   # loads sample products, contacts, orders
 ```
 
-Run the whole test suite from a clean database (about 5 minutes):
+Run the whole test suite from a clean database (about 10 minutes):
 
 ```bash
 ./scripts/test.sh
@@ -98,16 +108,16 @@ Run the whole test suite from a clean database (about 5 minutes):
 
 | Requirement | Where to look |
 |---|---|
-| **n8n**: build, modify, maintain, troubleshoot | `workflows/*.json` (generated from `scripts/build_workflows.py`). Webhooks with header auth and HMAC, schedules, sub-workflow, error workflow, Code nodes, HTTP Request with retries, Postgres, If branches, Respond to Webhook. |
-| **SQL**: joins, aggregations, subqueries, transformations | [Where the SQL is](#where-the-sql-is). `db/functions.sql` (transactional, idempotent ingest functions; reorder view with CTEs), `db/checks/data_quality.sql` (12 checks, upsert and resolve tracking), `db/reports/*.sql` (window functions: `lag`, `rank`, `ntile`, running shares; Sydney-time bucketing; AR aging with a payments subquery), `db/fixes/*.sql` (audited clean-up with `to_jsonb`, `LATERAL`, unique indexes) |
+| **n8n**: build, modify, maintain, troubleshoot | `workflows/*.json` (generated from `scripts/build_workflows.py`). Webhooks with header auth and HMAC, schedules, sub-workflow, error workflow, Code nodes, HTTP Request with retries, Postgres, If branches, Respond to Webhook. A database-backed retry queue (12) and inbound Zoho Books webhooks (13). |
+| **SQL**: joins, aggregations, subqueries, transformations | [Where the SQL is](#where-the-sql-is). `db/functions.sql` (transactional, idempotent ingest functions; reorder view with CTEs), `db/checks/data_quality.sql` (12 checks, upsert and resolve tracking), `db/analytics.sql` (reporting views, a read-only role and a guarded `run_readonly()` with EXPLAIN cost limits), the retry queue (`FOR UPDATE SKIP LOCKED`, exponential backoff with jitter), `db/reports/*.sql` (window functions: `lag`, `rank`, `ntile`, running shares; Sydney-time bucketing; AR aging with a payments subquery), `db/fixes/*.sql` (audited clean-up with `to_jsonb`, `LATERAL`, unique indexes) |
 | **JavaScript or Python** | JavaScript in the n8n Code nodes (validation in cents, paging with backoff, HMAC verification, classification) and the mock API server (`mock-apis/server.js`). Python for the seed generator, the anomaly analysis (`analysis/`) with unit tests, and the end-to-end tests. |
-| **REST APIs**: HTTP, JSON, auth, webhooks | Google service-account sign-in done by hand (RS256-signed JWT swapped for a token) and the Cloud Storage upload API with MD5 checks; the Claude Messages API with structured output and 429/529 retries; Zoho Books customer payments; OAuth 2 refresh-token flow with a shared token cache (and the "HTTP 200 with an error" answer Zoho gives for bad credentials); `Zoho-oauthtoken` header auth; pagination; 429 backoff; 401 refresh; batched lookups by id; idempotent invoicing by checking the reference first; inbound webhooks with header keys and HMAC-SHA256 signatures with a replay window; CORS on the status API. |
-| **Data analysis**: inconsistencies and anomalies | Bank reconciliation that explains every line it can't match (short paid, paid twice, several possible invoices); the export's independent SQL total check; nightly data checks (`db/checks`), `analysis/anomaly_report.py` (price typos, below-cost sales, robust z-score on daily revenue using median and MAD). Every planted mistake is listed in [docs/seeded-issues.md](docs/seeded-issues.md) with what found it. |
-| **Business processes**: sales, purchasing, inventory, finance, support | Enquiry to lead to draft quote; bank statement to recorded payment; web and CRM sales into one order table; stock reservation and movements; reorder maths and draft POs; invoicing in Books; accounts receivable aging; ticket triage with order and payment context. |
+| **REST APIs**: HTTP, JSON, auth, webhooks | Google service-account sign-in done by hand (RS256-signed JWT swapped for a token) and the Cloud Storage upload API with MD5 checks; the Claude Messages API with structured output and 429/529 retries; Zoho Books customer payments, sent once and retried later only after checking Books for them (a lost answer is not a failed call), and Books webhooks with a shared secret, idempotent event ids and out-of-order handling; OAuth 2 refresh-token flow with a shared token cache (and the "HTTP 200 with an error" answer Zoho gives for bad credentials); `Zoho-oauthtoken` header auth; pagination; 429 backoff; 401 refresh; batched lookups by id; idempotent invoicing by checking the reference first; inbound webhooks with header keys and HMAC-SHA256 signatures with a replay window; CORS on the status API. |
+| **Data analysis**: inconsistencies and anomalies | Bank reconciliation that explains every line it can't match (short paid, paid twice, several possible invoices); the export's independent SQL total check; nightly data checks (`db/checks`), `analysis/anomaly_report.py` (price typos, below-cost sales, robust z-score on daily revenue using median and MAD). Workflow 13 compares invoice balances with Books after every payment event and reports drift. Every planted mistake is listed in [docs/seeded-issues.md](docs/seeded-issues.md) with what found it. |
+| **Business processes**: sales, purchasing, inventory, finance, support | Enquiry to lead to draft quote; bank statement to recorded payment, including payments entered or deleted in Books; web and CRM sales into one order table; stock reservation and movements; reorder maths and draft POs; invoicing in Books; accounts receivable aging; ticket triage with order and payment context. |
 | **Troubleshooting with logs, root cause** | Every workflow writes to `integration_log`; failures go through the error handler. [INC-001](docs/incidents/INC-001-duplicate-web-orders.md) walks a duplicate-order incident from the log lines to the root cause, the fix and the regression test. |
-| **AI tools, checking their results** | Workflow 08 asks Claude for structured output **with the customer's exact words as evidence**, then checks every field in code (evidence really in the message, numbers, products, quantities, email, intent) and applies business rules. Prices never come from the AI. Every call is logged in `ai_runs`. Tested on 20 hand-labelled enquiries where the mock AI gives 8 deliberately wrong answers: 7 caught, and the one miss is written up ([docs/ai-triage.md](docs/ai-triage.md), [report](analysis/ai_eval_report.md)). |
+| **AI tools, checking their results** | Workflow 08 asks Claude for structured output **with the customer's exact words as evidence**, then checks every field in code (evidence really in the message, numbers, products, quantities, email, intent) and applies business rules. Prices never come from the AI. Every call is logged in `ai_runs`. Tested on 20 hand-labelled enquiries where the mock AI gives 8 deliberately wrong answers: all 8 caught ([docs/ai-triage.md](docs/ai-triage.md), [report](analysis/ai_eval_report.md)). Workflow 11 lets the AI write SQL behind five layers of checks, each tested on its own ([docs/ask-the-database.md](docs/ask-the-database.md)). |
 | **Documentation** | [docs/workflows](docs/workflows/README.md), sticky notes in every workflow, the incident write-up, comments on every SQL object. |
-| **Zoho CRM and Books** (desirable) | Written against Zoho CRM API v8 and Zoho Books API v3: sales order sync with line items, contact and product lookups, Books customers, items, GST and invoices, Books customer payments applied to invoices (workflow 09), CRM leads (08), a Self Client OAuth setup, and a script that loads sample data into a real account ([setup](docs/zoho-setup.md)). Tested end to end against the mock; not yet run against a live account. |
+| **Zoho CRM and Books** (desirable) | Written against Zoho CRM API v8 and Zoho Books API v3: sales order sync with line items, contact and product lookups, Books customers, items, GST and invoices, Books customer payments applied to invoices (workflow 09) with a retry queue (12), Books payment webhooks (13, [docs/books-sync.md](docs/books-sync.md)), CRM leads (08), a Self Client OAuth setup, and a script that loads sample data into a real account ([setup](docs/zoho-setup.md)). Tested end to end against the mock; not yet run against a live account. |
 | **HTML/CSS** (desirable) | The status page, `mock-apis/public/index.html` (plain HTML, CSS and JavaScript, light and dark). |
 | **Google Cloud** (desirable) | Workflow 10 writes each day's sales to Cloud Storage as partitioned newline-delimited JSON with manifests, signing in as a service account; BigQuery tables and queries for it in [gcp/bigquery.sql](gcp/bigquery.sql). Tested against a local Cloud Storage emulator; not yet run against a real Google Cloud project, and the BigQuery part is not run at all ([docs/google-cloud.md](docs/google-cloud.md)). |
 
@@ -117,13 +127,14 @@ Run the whole test suite from a clean database (about 5 minutes):
  Web shop ──webhook──▶ ┌──────────────┐ ──OAuth / REST──▶ Zoho CRM   (mock or real)
  Enquiries ─webhook──▶ │              │ ──REST─────────▶ Zoho Books (mock or real)
  Help desk ─signed──▶  │     n8n      │ ──REST─────────▶ Claude API (mock or real)
- Bank CSV ──webhook──▶ │ 12 workflows │ ──JWT / REST───▶ Cloud Storage (emulator or real)
+ Bank CSV ──webhook──▶ │ 15 workflows │ ──JWT / REST───▶ Cloud Storage (emulator or real)
  Schedules ──────────▶ │              │ ──webhook──────▶ Team chat  (mock)
+ Zoho Books ─webhook─▶ │              │
                        └──────┬───────┘
                               │ SQL
                        ┌──────▼───────┐
                        │  PostgreSQL  │  orders, stock, POs, invoices, payments, tickets,
-                       │   kivi_ops   │  enquiries, ai_runs, bank lines, export_runs, logs
+                       │   kivi_ops   │  enquiries, ai_runs, bank lines, retry_queue, logs
                        └──────▲───────┘
  Status page (HTML) ──GET /webhook/ops-status (workflow 07)
 ```
@@ -136,12 +147,15 @@ Design choices worth knowing:
 - **Reply first, slow work after.** Webhook senders get an answer before any call to Zoho.
 - **Idempotent everywhere it matters**: web orders (`webhook_events`), CRM sync (upsert on the
   CRM id, cursor only moves after success), Books invoices (look up our order number as the
-  reference first and link it, because Books itself allows duplicates), tickets (unique help desk id), purchase orders (stock on order counts).
+  reference first and link it, because Books itself allows duplicates), Books payments (sent
+  once; a failed one is retried only after looking for it in Books), Books webhooks (event ids,
+  tombstones for deletions), tickets (unique help desk id), purchase orders (stock on order counts).
 - **People decide the expensive things.** Purchase orders and AI quotes are drafts; data
   problems and bank lines that need judgement are reported with the reason, not
   auto-corrected.
 - **AI output is input, not truth.** It's checked like any other untrusted data before it
-  reaches the CRM, and prices come from the database.
+  reaches the CRM, and prices come from the database. SQL the AI writes runs only on a
+  read-only login, on views without personal details.
 
 ## What is real and what is mocked
 
@@ -167,8 +181,9 @@ All of it is plain PostgreSQL you can open and run on its own:
 
 | File | What it shows |
 |---|---|
-| [db/schema.sql](db/schema.sql) | 23 tables with keys, checks and comments: orders, lines, stock, movements, POs, invoices, payments, tickets, enquiries, AI runs, quotes, bank lines and matches, exports, logs (plus `fix_audit`, made by the fixes) |
-| [db/functions.sql](db/functions.sql) | PL/pgSQL functions the workflows call: web order and CRM upsert in one transaction each, ticket matching, draft POs, AI triage results with quote pricing; **bank reconciliation** (`kivi_reconcile_bank`: reference, multi-invoice and amount-plus-surname matching with word tokens, outstanding balances, a reason for every line it won't match); views such as `v_reorder_suggestions` (CTEs) and `v_orders_to_invoice` (`json_agg`) |
+| [db/schema.sql](db/schema.sql) | 26 tables with keys, checks and comments: orders, lines, stock, movements, POs, invoices, payments, tickets, enquiries, AI runs, quotes, bank lines and matches, the retry queue, Books deletion tombstones, AI questions, exports, logs (plus `fix_audit`, made by the fixes) |
+| [db/functions.sql](db/functions.sql) | PL/pgSQL functions the workflows call: web order and CRM upsert in one transaction each, ticket matching, draft POs, AI triage results with quote pricing; **bank reconciliation** (`kivi_reconcile_bank`: reference, multi-invoice and amount-plus-surname matching with word tokens, outstanding balances, a reason for every line it won't match); the **retry queue** (`kivi_claim_retry_jobs` with `SKIP LOCKED`, `kivi_finish_retry_jobs`, backoff in `kivi_retry_delay`); **Books webhooks** (`kivi_apply_books_payment_event`: idempotent, advisory locks, tombstones); views such as `v_reorder_suggestions` (CTEs) and `v_orders_to_invoice` (`json_agg`) |
+| [db/analytics.sql](db/analytics.sql) | Reporting views for workflow 11 with no personal details, the `kivi_reader` role, and `analytics.run_readonly()` (refuses a writable connection, EXPLAIN cost limit, row cap) |
 | [gcp/bigquery.sql](gcp/bigquery.sql) | BigQuery for the export: external table over the day folders, a partitioned and clustered table, a reconciliation query and a window-function report (not run here) |
 | [db/checks/data_quality.sql](db/checks/data_quality.sql) | 12 data checks (duplicates, stock drift, invoice vs order totals, overpayments...) with first-seen and resolved tracking |
 | [db/reports/](db/reports) | 7 reports: sales by channel and month, margin, customer value (`rank`, `ntile`), AR aging, reorder, incident trace (`lag`), support load |
@@ -180,7 +195,7 @@ psql postgresql://kivi:kivi_local_only@localhost:5433/kivi_ops -f db/reports/04_
 
 ## What was tested
 
-`./scripts/test.sh` starts from an empty database and runs **138 checks**, all passing on the
+`./scripts/test.sh` starts from an empty database and runs **198 checks**, all passing on the
 last run. Highlights:
 
 - Web intake: created, duplicate, wrong total, fractional quantity, unknown SKU, wrong key,
@@ -209,6 +224,16 @@ last run. Highlights:
 - Google Cloud export: files match the database and read back with matching checksums, no
   personal details in them, re-runs replace instead of doubling, bad dates and a badly
   signed JWT are refused, storage down is recorded and alerted and a re-run recovers.
+- Ask the database: good answers checked against the raw tables, a wrong column fixed on the
+  second try, an invented figure withheld; SQL that deletes, reads customers, hides a second
+  statement or a comment, calls a server function, is too expensive or runs too long is
+  refused or stopped; the read-only login is tested on its own too.
+- Retry queue: Books down, Retry-After, Books back, Books saving a payment but answering 504
+  (found, not re-sent), running out of tries, paid by hand while waiting, three runs at once,
+  a run that died holding a job. No case pays twice.
+- Books sync: hand-entered and deleted payments, the same webhook twice, webhooks out of order,
+  a lost webhook found as balance drift, a webhook for a payment still in the retry queue,
+  a reconciled payment deleted in Books, an unknown invoice, a wrong secret.
 
 The end-to-end tests also caught three bugs while this was being built, which are now fixed
 and covered:
@@ -221,7 +246,7 @@ and covered:
 3. The seed data put a price typo inside one of the duplicate order pairs, so the "duplicate"
    didn't match its original. Duplicates are now kept identical.
 
-Not tested: a live Zoho account, the real Claude API and a real Google Cloud project (the
+Not tested: a live Zoho account (including a real Books workflow rule sending the webhooks), the real Claude API and a real Google Cloud project (the
 code is written for each, with setup steps above), BigQuery, a real web shop, help desk or
 bank feed, n8n in queue mode or under load.
 
@@ -243,12 +268,14 @@ scripts/                  setup, test, apply-fixes, export_csv, build_workflows.
                           use-real-zoho.sh, zoho_bootstrap.py, zoho_get_refresh_token.py, zoho_api.py,
                           use-real-ai.sh, ai_eval.py, make_bank_statement.py
 ai/enquiries.json         20 labelled test enquiries for the AI evaluation
+ai/questions.json         14 test questions for Ask the database (several deliberately bad)
 gcp/                      BigQuery SQL; local throwaway key maker (keys themselves are not committed)
 zoho/sample_data.json     sample CRM contacts and sales orders (used by the mock and the bootstrap)
 workflows/                the n8n workflows (JSON, generated by scripts/build_workflows.py)
 n8n/credentials.json      local demo credentials, imported by setup
 db/schema.sql             tables
-db/functions.sql          ingest and upsert functions, views
+db/functions.sql          ingest and upsert functions, views, retry queue, Books sync
+db/analytics.sql          read-only reporting views and role for Ask the database
 db/checks/                the 12 data checks
 db/reports/               7 reporting queries
 db/fixes/                 audited one-off data fixes
@@ -256,7 +283,7 @@ db/seed.sql               generated demo data (with planted mistakes)
 analysis/                 Python anomaly report and its tests; the AI evaluation report
 mock-apis/                mock Zoho, Claude API, Google token endpoint, chat, and the status page
 tests/test_e2e.py         end-to-end tests
-docs/                     workflow pages, Zoho, AI and Google Cloud guides, incident write-up,
+docs/                     workflow pages, Zoho, Books sync, AI, Ask the database and Google Cloud guides, incident write-up,
                           seeded-issue answer key
 ```
 

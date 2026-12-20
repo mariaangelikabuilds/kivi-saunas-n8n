@@ -21,9 +21,13 @@ Reference).
      no match: **needs review** with the reason; money out is ignored.
 4. *Record payments in Zoho Books*: per bank line, reads each invoice in Books first and
    refuses if Books shows less left to pay than we'd apply (already recorded), checks the
-   invoices are one customer's, marks a draft invoice sent, then creates one customer payment.
+   invoices are one customer's, marks a draft invoice sent, then creates one customer payment
+   with the reference `KIVI-BANK-<bank line id>`. Reads are retried; the payment itself is
+   sent **once**. If Books answers 5xx, 429 or times out, the line is `queued` for
+   [workflow 12](12-retry-queue.md) instead of retried on the spot, because Books may have
+   saved it.
 5. *Save payments*: `kivi_record_bank_payments()` writes `payments`, updates invoice status,
-   or sends a refused line to review with Books' answer.
+   queues a line Books didn't answer, or sends a refused line to review with Books' answer.
 6. *Write the summary*, *Tell finance* in chat, *Log reconciliation*, reply with the summary.
 
 **Writes.** `bank_transactions`, `bank_matches`, `payments`, `invoices.status`, Zoho Books
@@ -36,5 +40,4 @@ date. Checks each line's outcome, the invoices' status in Postgres and in Zoho B
 Books payment per bank line, and that sending the same statement again pays nothing twice.
 A file that isn't a statement is refused.
 
-**Not tested yet.** Books going down partway through a run (the mock can simulate it with
-`booksPaymentOutage`; the workflow sends refused lines to review, but no test drives it).
+**Not tested yet.** A live Zoho Books account. Books outages are now tested through workflow 12.

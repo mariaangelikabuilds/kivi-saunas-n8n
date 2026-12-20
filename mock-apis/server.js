@@ -9,10 +9,15 @@
 // simplified. The same workflows run against a real Zoho account by changing base URLs and
 // credentials (see docs/zoho-setup.md).
 //
-// It also imitates the Claude Messages API (POST /llm/v1/messages) for workflow 08, answering
-// from ai/enquiries.json so the AI step runs offline and repeatably. Some of those answers are
-// deliberately wrong, to show the checks catching them. With a real key (see docs/ai-triage.md)
-// workflow 08 calls the real API instead.
+// It also imitates the Claude Messages API (POST /llm/v1/messages) for workflows 08 and 11,
+// answering from ai/enquiries.json and ai/questions.json so the AI steps run offline and
+// repeatably. Some of those answers are deliberately wrong, to show the checks catching them.
+// With a real key (see docs/ai-triage.md) the workflows call the real API instead.
+//
+// Zoho Books can be told to fail when a payment is created (an outage, the next N calls, or
+// "saved it, then timed out", the case that makes blind retries dangerous) for workflow 12,
+// and it sends Books-style webhooks to n8n when a payment is created or deleted, for workflow
+// 13. /admin/books/* acts like someone using Books by hand (docs/books-sync.md).
 //
 // It also serves the HTML status page at / (see public/).
 // No dependencies: plain Node.js http module.
@@ -33,6 +38,10 @@ const AI_FIXTURES = (() => {
   try { return JSON.parse(fs.readFileSync(process.env.AI_FIXTURES || path.join(__dirname, '..', 'ai', 'enquiries.json'), 'utf8')).enquiries; }
   catch (e) { return []; }
 })();
+const QUESTION_FIXTURES = (() => {
+  try { return JSON.parse(fs.readFileSync(process.env.AI_QUESTION_FIXTURES || path.join(__dirname, '..', 'ai', 'questions.json'), 'utf8')).questions; }
+  catch (e) { return []; }
+})();
 const SAMPLE = JSON.parse(fs.readFileSync(process.env.SAMPLE_DATA || path.join(__dirname, '..', 'zoho', 'sample_data.json'), 'utf8'));
 
 const config = {
@@ -41,11 +50,33 @@ const config = {
   contactSearchDelayMs: 0, // set via /admin/config to reproduce the slow-CRM incident
   llmOverloaded: 0,         // the next N AI calls get HTTP 529 "overloaded", to test retries
   crmOutage: false,         // set via /admin/config to make CRM reads fail with 503
+  // Zoho Books payment failures, for the retry queue (workflow 12):
+  booksPaymentOutage: false,        // every new payment gets 503
+  booksPaymentFailNext: 0,          // the next N new payments get 503
+  booksPaymentSaveThenTimeout: 0,   // the next N payments are SAVED, then the answer is a 504 (the dangerous case)
+  booksRetryAfterSeconds: 0,        // sent as Retry-After with those 503s (0 = no header)
+  // Books webhooks (workflow 13): a payment created or deleted in Books is posted to n8n
+  booksWebhooks: Boolean(process.env.BOOKS_WEBHOOK_URL),
 };
 
 const round2 = (n) => Math.round(n * 100) / 100;
 let idSeq = 0;
 const newId = (prefix) => `${prefix}${String(++idSeq).padStart(6, '0')}`;
+
+// Fills a mock answer template from the query's rows: {{0.col}}, {{rows}}, {{each}}..{{/each}}, |money
+function fillAnswer(tpl, rows) {
+  const fmt = (v, f) => {
+    if (v === null || v === undefined) return 'unknown';
+    if (f === 'money') return '$' + Number(v).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return String(v);
+  };
+  const one = (t, row) => t.replace(/\{\{(\w+)(?:\|(\w+))?\}\}/g, (_, c, f) => fmt(row[c], f));
+  return tpl
+    .replace(/\{\{each\}\}([\s\S]*?)\{\{\/each\}\}/g, (_, inner) => rows.map((r) => one(inner, r)).join('').replace(/;\s*$/, '.'))
+    .replace(/\{\{rows\}\}/g, String(rows.length))
+    .replace(/\{\{(\d+)\.(\w+)(?:\|(\w+))?\}\}/g, (_, i, c, f) => fmt((rows[Number(i)] || {})[c], f))
+    .trim();
+}
 
 // ---------------- in-memory state ----------------
 let state;
@@ -58,6 +89,7 @@ function emptyState() {
     crm: { Contacts: [], Products: [], Sales_Orders: [], Leads: [] },
     llmCalls: [],              // what the AI was asked (model, prompt size), for tests
     gcpTokens: [],             // Google access tokens handed out, for tests
+    booksEvents: [],           // webhook events Books sent (or would have sent), with the delivery result
     books: {
       taxes: [{ tax_id: '700000000000001', tax_name: 'GST', tax_percentage: 10, tax_type: 'tax' }],
       contacts: [], items: [], invoices: [], customerpayments: [],
@@ -109,6 +141,31 @@ function salesOrder(id, rec, modified) {
   return { id, Subject: rec.Subject, Sales_Channel: rec.Sales_Channel || null, Status: rec.Status || 'Created',
            Contact_Name: rec.Contact_Name || null, Ordered_Items: items,
            Sub_Total: sub, Tax: tax, Grand_Total: round2(sub + tax), Modified_Time: modified || nowSydney() };
+}
+
+// A Zoho Books webhook. In real Books this is a workflow rule on Customer Payments with a
+// webhook action; its body and headers are what you configure there (docs/books-sync.md).
+function booksEvent(type, payment, deliver = config.booksWebhooks) {
+  const ev = { event_id: 'evt_' + crypto.randomBytes(8).toString('hex'), event_type: type,
+               event_time: nowSydney(), organization_id: BOOKS_ORG_ID, data: { payment: { ...payment } } };
+  const rec = { event: ev, deliveries: [] };
+  state.booksEvents.push(rec);
+  if (deliver) setTimeout(() => deliverBooksEvent(rec).catch(() => {}), 0);   // after Books has answered, like the real thing
+  return rec;
+}
+async function deliverBooksEvent(rec) {
+  const url = process.env.BOOKS_WEBHOOK_URL;
+  if (!url) return { status: null, error: 'BOOKS_WEBHOOK_URL is not set' };
+  let out;
+  try {
+    const r = await fetch(url, { method: 'POST', body: JSON.stringify(rec.event),
+      headers: { 'Content-Type': 'application/json', 'X-Kivi-Books-Secret': process.env.BOOKS_WEBHOOK_SECRET || '' } });
+    const text = await r.text();
+    let body; try { body = JSON.parse(text); } catch (e) { body = text; }
+    out = { at: new Date().toISOString(), status: r.status, body };
+  } catch (e) { out = { at: new Date().toISOString(), status: null, error: e.message }; }
+  rec.deliveries.push(out);
+  return out;
 }
 
 function nowSydney() {
@@ -358,9 +415,17 @@ async function handle(req, res) {
   }
   if (p === '/books/v3/customerpayments') {
     if (!booksAuth(req, res, url)) return;
-    if (req.method === 'GET') return send(res, 200, booksPage(state.books.customerpayments, url, 'customerpayments'));
+    if (req.method === 'GET') {
+      // Books filters the list by reference_number (exact match)
+      const ref = url.searchParams.get('reference_number');
+      return send(res, 200, booksPage(state.books.customerpayments.filter((x) => ref === null || x.reference_number === ref), url, 'customerpayments'));
+    }
     if (req.method === 'POST') {
-      if (config.booksPaymentOutage) return send(res, 503, { code: 503, message: 'Service temporarily unavailable' });
+      if (config.booksPaymentOutage || config.booksPaymentFailNext > 0) {
+        if (config.booksPaymentFailNext > 0) config.booksPaymentFailNext -= 1;
+        if (config.booksRetryAfterSeconds) res.setHeader('Retry-After', String(config.booksRetryAfterSeconds));
+        return send(res, 503, { code: 503, message: 'Service temporarily unavailable' });
+      }
       const customer = state.books.contacts.find((c) => c.contact_id === body.customer_id);
       if (!customer) return send(res, 400, { code: 4, message: 'Invalid value passed for customer_id' });
       const amount = Number(body.amount);
@@ -386,6 +451,12 @@ async function handle(req, res) {
         amount, unused_amount: round2(amount - total), date: body.date, reference_number: body.reference_number || '',
         description: body.description || '', invoices: applied.map((a) => ({ invoice_id: a.invoice_id, amount_applied: Number(a.amount_applied) })) };
       state.books.customerpayments.push(payment);
+      booksEvent('customer_payment.created', payment);
+      if (config.booksPaymentSaveThenTimeout > 0) {
+        // Books saved it, but the answer never reaches the caller: a blind retry would pay twice
+        config.booksPaymentSaveThenTimeout -= 1;
+        return send(res, 504, { code: 504, message: 'Gateway Time-out' });
+      }
       return send(res, 201, { code: 0, message: 'The payment has been created.', payment });
     }
   }
@@ -438,13 +509,36 @@ async function handle(req, res) {
     if (!fmt || fmt.type !== 'json_schema' || !fmt.schema) return err(400, 'invalid_request_error', 'this mock only answers structured-output requests');
     const text = body.messages.map((msg) => (typeof msg.content === 'string' ? msg.content
       : (msg.content || []).map((c) => c.text || '').join(''))).join('\n');
-    const fx = AI_FIXTURES.find((f) => text.includes(f.message));
-    const blank = Object.fromEntries(Object.keys(fmt.schema.properties || {}).map((k) => [k, null]));
-    const answer = fx ? fx.mock_answer : { ...blank, intent: 'other', items: [], power_supply: 'unknown', install_location: 'unknown',
-                                            summary: 'Could not tell what this enquiry is about.', confidence: 'low' };
+    const props = (fmt.schema && fmt.schema.properties) || {};
+    let answer, matched = null, kind = 'enquiry';
+    if (props.sql || props.answer) {
+      // Workflow 11: first call writes SQL for a question, second call writes the answer from the rows
+      kind = props.sql ? 'sql' : 'answer';
+      const fx = QUESTION_FIXTURES.find((f) => text.includes(`<question>\n${f.question}\n</question>`));
+      matched = fx ? fx.id : null;
+      if (kind === 'sql') {
+        if (!fx) answer = { can_answer: false, sql: null, explanation: '', cannot_answer_reason: 'The local stand-in for the AI only knows the example questions in ai/questions.json.' };
+        else if (fx.mock_cannot_answer) answer = { can_answer: false, sql: null, explanation: '', cannot_answer_reason: fx.mock_cannot_answer };
+        else {
+          const retry = text.includes('<previous_attempt>') && fx.mock_sql_retry;
+          answer = { can_answer: true, sql: retry ? fx.mock_sql_retry : fx.mock_sql, explanation: retry ? 'Fixed the column name from the database error.' : 'Reads the reporting views.', cannot_answer_reason: null };
+        }
+      } else {
+        const m = /<rows>\n([\s\S]*?)\n<\/rows>/.exec(text);
+        let rows = [];
+        try { rows = m ? JSON.parse(m[1]) : []; } catch (e) { rows = []; }
+        answer = { answer: fx ? fillAnswer(fx.mock_answer || '', rows) : 'I can only describe the rows the query returned.' };
+      }
+    } else {
+      const fx = AI_FIXTURES.find((f) => text.includes(f.message));
+      matched = fx ? fx.id : null;
+      const blank = Object.fromEntries(Object.keys(props).map((k) => [k, null]));
+      answer = fx ? fx.mock_answer : { ...blank, intent: 'other', items: [], power_supply: 'unknown', install_location: 'unknown',
+                                       summary: 'Could not tell what this enquiry is about.', confidence: 'low' };
+    }
     const out = JSON.stringify(answer);
-    state.llmCalls.push({ at: new Date().toISOString(), model: body.model, prompt_chars: text.length + String(body.system || '').length,
-                          matched: fx ? fx.id : null });
+    state.llmCalls.push({ at: new Date().toISOString(), model: body.model, kind, prompt_chars: text.length + String(body.system || '').length,
+                          matched, prompt_has_email: /[^@\s<]+@[^@\s>]+\.[a-z]{2,}/i.test(text) });
     return send(res, 200, { id: 'msg_mock_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant',
       model: body.model, content: [{ type: 'text', text: out }], stop_reason: 'end_turn', stop_sequence: null,
       usage: { input_tokens: Math.ceil((text.length + String(body.system || '').length) / 4), output_tokens: Math.ceil(out.length / 4) } });
@@ -490,16 +584,58 @@ async function handle(req, res) {
   }
   if (p === '/chat/messages' && req.method === 'GET') return send(res, 200, state.chat);
 
+  // --- things a person does in the Zoho Books web app, which Books then reports by webhook ---
+  if (p === '/admin/books/record-payment' && req.method === 'POST') {
+    const inv = state.books.invoices.find((i) => i.invoice_number === body.invoice_number);
+    if (!inv) return send(res, 404, { message: `no Books invoice ${body.invoice_number}` });
+    const amount = round2(Number(body.amount !== undefined ? body.amount : inv.balance));
+    if (inv.status === 'draft') inv.status = 'sent';   // the Books UI marks it sent when you record a payment
+    inv.balance = round2(inv.balance - amount);
+    inv.status = inv.balance <= 0 ? 'paid' : 'partially_paid';
+    const customer = state.books.contacts.find((c) => c.contact_id === inv.customer_id) || {};
+    const payment = { payment_id: newId('46449000050'), payment_number: String(state.books.customerpayments.length + 1),
+      customer_id: inv.customer_id, customer_name: customer.contact_name || '', payment_mode: body.payment_mode || 'banktransfer',
+      amount, unused_amount: 0, date: body.date || nowSydney().slice(0, 10), reference_number: body.reference_number || '',
+      description: body.description || 'Recorded in Books', invoices: [{ invoice_id: inv.invoice_id, amount_applied: amount }] };
+    state.books.customerpayments.push(payment);
+    const rec = booksEvent('customer_payment.created', payment, false);
+    const delivery = body.deliver === false ? null : await deliverBooksEvent(rec);
+    return send(res, 200, { payment, event: rec.event, delivery });
+  }
+  if (p === '/admin/books/delete-payment' && req.method === 'POST') {
+    const idx = state.books.customerpayments.findIndex((x) => x.payment_id === body.payment_id);
+    if (idx < 0) return send(res, 404, { message: `no Books payment ${body.payment_id}` });
+    const [payment] = state.books.customerpayments.splice(idx, 1);
+    for (const a of payment.invoices) {
+      const inv = state.books.invoices.find((i) => i.invoice_id === a.invoice_id);
+      if (!inv) continue;
+      inv.balance = round2(inv.balance + a.amount_applied);
+      inv.status = inv.balance >= inv.total ? 'sent' : 'partially_paid';
+    }
+    const rec = booksEvent('customer_payment.deleted', payment, false);
+    const delivery = body.deliver === false ? null : await deliverBooksEvent(rec);
+    return send(res, 200, { payment, event: rec.event, delivery });
+  }
+  if (p === '/admin/books/deliver' && req.method === 'POST') {   // send (or send again) a stored event
+    const rec = state.booksEvents.find((r) => r.event.event_id === body.event_id);
+    if (!rec) return send(res, 404, { message: `no event ${body.event_id}` });
+    return send(res, 200, await deliverBooksEvent(rec));
+  }
+  if (p === '/admin/books/events' && req.method === 'GET') return send(res, 200, state.booksEvents);
+
   // --- test helpers ---
   if (p === '/admin/config' && req.method === 'POST') { Object.assign(config, body); return send(res, 200, config); }
   if (p === '/admin/reset' && req.method === 'POST') {
     resetState();
-    Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false, llmOverloaded: 0, booksPaymentOutage: false });
+    Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false, llmOverloaded: 0, booksPaymentOutage: false,
+                            booksPaymentFailNext: 0, booksPaymentSaveThenTimeout: 0, booksRetryAfterSeconds: 0,
+                            booksWebhooks: Boolean(process.env.BOOKS_WEBHOOK_URL) });
     return send(res, 200, { ok: true });
   }
   // Empty CRM and Books, to test scripts/zoho_bootstrap.py from scratch
   if (p === '/admin/empty-zoho' && req.method === 'POST') {
-    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat, llmCalls: state.llmCalls, gcpTokens: state.gcpTokens };
+    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat, llmCalls: state.llmCalls, gcpTokens: state.gcpTokens,
+                   booksEvents: state.booksEvents };
     state = { ...emptyState(), ...keep };
     return send(res, 200, { ok: true });
   }

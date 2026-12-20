@@ -31,7 +31,7 @@ Asking for evidence is what makes the answer checkable.
 | Numbers in the answer match the words | heater_kw = 9, but the customer wrote "the 6 kW heater" |
 | Each SKU is a real product | `KS-CABIN-3` doesn't exist |
 | The product matches its evidence (kW, sauna size) | the 9 kW heater picked for "the 6 kW heater" |
-| The quantity matches any number in its evidence ("3 bags", "two") | |
+| The quantity matches any number in its evidence ("3 bags", "two"), or in the few words just before it | E-1009: "two of the bucket and ladle sets" quoted as 1 |
 | Postcode and power supply appear in the message | postcode given for "our farm" with no number |
 | The email is the one the enquiry came from | the AI "corrected" noah.k@ to noah.kim@ |
 | The intent agrees with simple keyword rules | a heater fault read as a quote request |
@@ -52,14 +52,15 @@ workflow and compares each AI answer and outcome with the right one. Latest repo
 [analysis/ai_eval_report.md](../analysis/ai_eval_report.md).
 
 With the local mock (whose answers are fixed, 8 of them deliberately wrong) the result is:
-20 of 20 enquiries end in the right place; **7 of the 8 wrong AI answers are caught**; no
+20 of 20 enquiries end in the right place; **all 8 wrong AI answers are caught**; no
 correct, simple enquiry is sent to review for nothing.
 
-**The one it misses (E-1009):** the customer asked for "two of the bucket and ladle sets";
-the AI answered quantity 1 and gave "bucket and ladle set" as evidence, leaving out "two".
-The evidence is genuinely in the message, so the quantity check had nothing to compare.
-Fix to try next: also read the few words just before the evidence for a quantity. It's left
-as a known gap, so the report shows a real miss rather than a perfect score.
+**The one it used to miss (E-1009):** the customer asked for "two of the bucket and ladle
+sets"; the AI answered quantity 1 and gave "the bucket and ladle sets" as evidence, leaving
+out "two". The evidence is genuinely in the message, so the quantity check had nothing to
+compare. The check now also reads the few words just before the evidence, back to the
+previous item ("please quote two of" gives 2; "2 heaters and the stones" gives nothing for
+the stones), so this one goes to review too.
 
 ## Using the real Claude API
 

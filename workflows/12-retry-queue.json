@@ -1,0 +1,453 @@
+{
+  "id": "kivi12retryqueue",
+  "name": "12 Retry queue",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi12retryqueue-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 12 Retry queue  (every 5 minutes, or POST /webhook/ops/run/retry-queue)\nWhen Zoho Books doesn't answer a payment (HTTP 5xx, 429, a timeout), workflow 09 doesn't\nretry on the spot. It puts the call in `retry_queue` and the bank line waits as `queued`.\n\n1. **Claims** due jobs with `FOR UPDATE SKIP LOCKED` (two runs at once never take the same\n   job; a job stuck 'running' for 10 minutes is taken again).\n2. **Checks before re-sending**: asks Books for a payment with our reference. A timeout can\n   happen *after* Books saved the payment; re-sending then would pay the invoice twice.\n3. Re-checks each invoice still owes the money (someone may have recorded it by hand).\n4. Sends it. 2xx: recorded locally. 4xx: no point retrying, the bank line goes to review.\n   5xx/429/timeout: back off (60 s doubling, max 6 h, +/-20% jitter, Retry-After wins).\n5. After 8 tries the job is **dead**: the bank line goes to review and finance is told.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n02",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/retry-queue",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "a38e11dd-46bb-5135-a27e-80b703d1415c"
+    },
+    {
+      "id": "kivi12retryqueue-n04",
+      "name": "Claim due jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_claim_retry_jobs(20)",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi12retryqueue-n05",
+      "name": "Anything due?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Anything due?-c1",
+              "leftValue": "={{ !!$json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n06",
+      "name": "Nothing due",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        180
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { claimed: 0, done: 0, retrying: 0, dead: 0, jobs: [] } }];\n"
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n07",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n08",
+      "name": "Replay the calls",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const helpers = this.helpers;\nconst token = $('Get Zoho token').first().json.access_token;\nconst org = $env.ZOHO_BOOKS_ORG_ID;\nconst base = `${$env.ZOHO_API_URL}/books/v3`;\nasync function raw(method, path, { qs = {}, body } = {}) {\n  try {\n    const res = await helpers.httpRequest({ method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,\n      headers: { Authorization: `Zoho-oauthtoken ${token}` }, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000 });\n    return { status: res.statusCode, body: res.body, retryAfter: Number((res.headers || {})['retry-after']) || null };\n  } catch (e) {\n    return { status: null, body: null, error: e.message };\n  }\n}\nconst ok = (r) => r.status >= 200 && r.status < 300 && r.body && r.body.code === 0;\nconst transient = (r) => r.status === null || r.status === 429 || r.status >= 500;\nconst describe = (r) => r.status === null ? `no answer (${r.error})` : `HTTP ${r.status}: ${(r.body && r.body.message) || JSON.stringify(r.body).slice(0, 200)}`;\n// 'retry': may pass, try later. 'dead': retrying can't help.\nclass Stop extends Error {\n  constructor(kind, r, message) { super(message || describe(r)); this.kind = kind; this.r = r; }\n}\nasync function books(method, path, opts) {\n  const r = await raw(method, path, opts);\n  if (ok(r)) return r.body;\n  throw new Stop(transient(r) ? 'retry' : 'dead', r);\n}\n\nconst jobs = $('Claim due jobs').all().map((i) => i.json).filter((j) => j.id);\nconst results = [];\nfor (const job of jobs) {\n  const p = job.payload;\n  const base_ = { job_id: Number(job.id), bank_txn_id: p.bank_txn_id, reference: p.reference, attempt: job.attempts + 1 };\n  try {\n    if (job.kind !== 'books_payment') throw new Stop('dead', null, `unknown job kind ${job.kind}`);\n    // 1. Did an earlier try land? (Books can save a payment and still time out.)\n    const found = ((await books('GET', '/customerpayments', { qs: { reference_number: p.reference } })).customerpayments || [])\n      .find((x) => x.reference_number === p.reference && x.customer_id === p.customer_id && Math.abs(Number(x.amount) - Number(p.amount)) < 0.005);\n    if (found) {\n      results.push({ ...base_, outcome: 'done', books_payment_id: found.payment_id,\n                     note: 'already in Zoho Books: an earlier try had landed, so nothing was sent again' });\n      continue;\n    }\n    // 2. Is the money still owed? Someone may have recorded it in Books meanwhile.\n    for (const a of p.request.invoices) {\n      const inv = (await books('GET', `/invoices/${a.invoice_id}`)).invoice;\n      if (inv.balance + 0.001 < Number(a.amount_applied)) {\n        throw new Stop('dead', null, `${inv.invoice_number} has only $${inv.balance} left to pay in Books (paid another way?)`);\n      }\n      if (inv.status === 'draft') await books('POST', `/invoices/${inv.invoice_id}/status/sent`);\n    }\n    // 3. Send it.\n    const r = await raw('POST', '/customerpayments', { body: p.request });\n    if (!ok(r)) throw new Stop(transient(r) ? 'retry' : 'dead', r);\n    results.push({ ...base_, outcome: 'done', http_status: r.status, books_payment_id: r.body.payment.payment_id });\n  } catch (e) {\n    if (!(e instanceof Stop)) throw e;   // a bug, not Books: let the error workflow report it\n    results.push({ ...base_, outcome: e.kind, http_status: e.r ? e.r.status : null,\n                   retry_after: e.r ? e.r.retryAfter : null, error: e.message });\n  }\n}\nreturn [{ json: { results } }];\n"
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n09",
+      "name": "Save the outcomes",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_finish_retry_jobs($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.results)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n10",
+      "name": "Write the summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const r = $input.first().json;\nconst results = $('Replay the calls').first().json.results;\nconst money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\nconst dead = r.dead_jobs || [];\nconst text = `Retry queue: tried ${results.length} job(s): ${r.done} recorded in Zoho Books, ` +\n             `${r.retrying} will try again later, ${r.dead} gave up.`;\nconst alert = dead.length\n  ? 'Zoho Books payments that could not be recorded; the bank lines are back in review:\\n' +\n    dead.map((j) => `- bank line ${j.bank_txn_id} (${money(j.amount)}): ${j.reason}`).join('\\n')\n  : '';\nreturn [{ json: { claimed: results.length, done: Number(r.done), retrying: Number(r.retrying), dead: Number(r.dead),\n                  text, alert, jobs: results } }];\n"
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n11",
+      "name": "Log the run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['12 Retry queue', $execution.id, 'retry_queue', $('Write the summary').first().json.dead ? 'warn' : 'info', $('Write the summary').first().json.text, null, JSON.stringify({ done: $('Write the summary').first().json.done, retrying: $('Write the summary').first().json.retrying, dead: $('Write the summary').first().json.dead })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n12",
+      "name": "Gave up on any?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Gave up on any?-c1",
+              "leftValue": "={{ $('Write the summary').first().json.dead > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi12retryqueue-n13",
+      "name": "Tell finance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $('Write the summary').first().json.alert }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi12retryqueue-n14",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Write the summary').first().json }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim due jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Claim due jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim due jobs": {
+      "main": [
+        [
+          {
+            "node": "Anything due?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything due?": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nothing due",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Replay the calls",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Replay the calls": {
+      "main": [
+        [
+          {
+            "node": "Save the outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save the outcomes": {
+      "main": [
+        [
+          {
+            "node": "Write the summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write the summary": {
+      "main": [
+        [
+          {
+            "node": "Log the run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the run": {
+      "main": [
+        [
+          {
+            "node": "Gave up on any?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gave up on any?": {
+      "main": [
+        [
+          {
+            "node": "Tell finance",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell finance": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
