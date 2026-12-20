@@ -20,6 +20,7 @@ services:
       - ./db/checks/data_quality.sql:/docker-entrypoint-initdb.d/03-data-quality.sql:ro
       - ./db/functions.sql:/docker-entrypoint-initdb.d/04-functions.sql:ro
       - ./db/analytics.sql:/docker-entrypoint-initdb.d/05-analytics.sql:ro
+      - ./db/logistics.sql:/docker-entrypoint-initdb.d/06-logistics.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U kivi -d kivi_ops"]
       interval: 3s
@@ -102,6 +103,12 @@ services:
       GCS_API_URL: ${GCS_API_URL:-http://fake-gcs:4443}
       GCS_BUCKET: ${GCS_BUCKET:-kivi-exports}
       GCP_SA_KEY_FILE: ${GCP_SA_KEY_FILE:-/gcp/local-service-account.json}
+      # PO approvals (workflow 14): approval links in chat point here
+      APPROVAL_BASE_URL: ${APPROVAL_BASE_URL:-http://localhost:5678/webhook}
+      # Delivery planning (workflow 15): the freight carrier (a local mock by default)
+      FREIGHT_API_URL: ${FREIGHT_API_URL:-http://mock-apis:8080/freight/v1}
+      FREIGHT_API_KEY: ${FREIGHT_API_KEY:-local-freight-key}
+      WAREHOUSE_POSTCODE: "2541"
     ports: ["5678:5678"]
     volumes:
       - ./workflows:/workflows:ro

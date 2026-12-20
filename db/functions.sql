@@ -81,9 +81,10 @@ BEGIN
     v_order_id := nextval(pg_get_serial_sequence('orders', 'id'));
     v_number   := 'KS-' || (100000 + v_order_id);
     INSERT INTO orders (id, order_number, channel, source_system, external_ref, customer_id, status,
-                        order_date, subtotal, gst, total)
+                        order_date, subtotal, gst, total, delivery_postcode)
     VALUES (v_order_id, v_number, 'web', 'webshop', v_ref, v_cust, 'paid',
-            coalesce((p->>'created_at')::timestamptz, now()), v_sub, round(v_sub * 0.10, 2), v_sub + round(v_sub * 0.10, 2));
+            coalesce((p->>'created_at')::timestamptz, now()), v_sub, round(v_sub * 0.10, 2), v_sub + round(v_sub * 0.10, 2),
+            nullif(p#>>'{customer,postcode}', ''));
 
     INSERT INTO order_lines (order_id, sku, qty, unit_price, line_total)
     SELECT v_order_id, l->>'sku', (l->>'qty')::int, (l->>'unit_price')::numeric,

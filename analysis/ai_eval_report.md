@@ -1,6 +1,6 @@
 # AI enquiry triage: evaluation
 
-Run `20261220102538` against model `mock-enquiry-reader` with 20 labelled enquiries (`ai/enquiries.json`).
+Run `20261220150129` against model `mock-enquiry-reader` with 20 labelled enquiries (`ai/enquiries.json`).
 With the local mock the AI's answers are fixed, so this measures the checks; with the real API
 it measures the model and the checks together. Re-run with `python3 scripts/ai_eval.py`.
 
@@ -11,7 +11,7 @@ it measures the model and the checks together. Re-run with `python3 scripts/ai_e
 - **Wrong answers caught by the checks** (sent to a person): 8 of 8
 - **Wrong answers that became a draft quote:** 0
 - **Correct, simple enquiries sent to review anyway:** 0
-- **Tokens:** 9845 in, 3178 out; latency median 11 ms, slowest 45 ms
+- **Tokens:** 9845 in, 3178 out; latency median 15 ms, slowest 27 ms
 
 ## AI accuracy by field
 

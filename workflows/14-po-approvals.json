@@ -1,0 +1,966 @@
+{
+  "id": "kivi14poapproval",
+  "name": "14 PO approvals",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi14poapproval-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 14 PO approvals  (every 15 minutes, POST /webhook/ops/run/po-approvals, and the approval links)\nDraft purchase orders (from workflow 04 or by hand) need a yes before they go to a supplier.\n\n**Rule** (ex GST): under $5,000 goes straight through; up to $20,000 the ops manager;\nabove that the ops manager **and** finance. Nobody approves a PO they created: the backup\nis asked instead.\n\n1. **Ask**: each approver gets a chat message with a one-time link. Only a hash of the link\n   is stored. Opening it (GET) shows the PO and changes nothing, so a chat link preview\n   can't approve. Approve / Reject is a POST.\n2. **Check at decision time**, in one locked transaction: the link is still open, the PO\n   still has the lines the approver was shown (a fingerprint of supplier + lines), the round\n   hasn't expired, and the approver didn't create it.\n3. **Chase**, in working hours (9 to 5 Sydney, weekdays, public holidays skipped): a\n   reminder with a fresh link after 4 hours, the backup approver after 8, and the round\n   expires after 24 (three working days). Ops can ask again with `{\"rerequest\": \"PO-3003\"}`.\n4. **Send**: once every approval is in, the PO goes into Zoho Books (vendor found or created,\n   our PO number as the reference so a re-run finds it instead of making a second one),\n   is emailed to the supplier, and is marked sent here with its expected date.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi14poapproval-n02",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/po-approvals",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "6143f39b-765f-51ae-9e10-a0df41b1292c"
+    },
+    {
+      "id": "kivi14poapproval-n04",
+      "name": "Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Run by hand: {\"now\": \"2026-12-22T09:30:00+11:00\"} to test the timers, {\"rerequest\": \"PO-3003\"}\nconst b = $json.body || {};\nreturn [{ json: { now: b.now || new Date().toISOString(), rerequest: b.rerequest || null } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n05",
+      "name": "Time out, remind, hand to backup",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_po_approval_timers($1::timestamptz)",
+        "options": {
+          "queryReplacement": "={{ [$json.now] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi14poapproval-n06",
+      "name": "Ask for approvals",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_po_request_approvals($1::timestamptz, $2)",
+        "options": {
+          "queryReplacement": "={{ [$('Settings').first().json.now, $('Settings').first().json.rerequest] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi14poapproval-n07",
+      "name": "Message the approvers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const this_ = this;\n\nasync function post(text) {\n  try {\n    await this_.helpers.httpRequest({ method: 'POST', url: $env.CHAT_WEBHOOK_URL, body: { text }, json: true, timeout: 10000 });\n    return true;\n  } catch (e) { return false; }\n}\n\nconst money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\nconst link = (t) => `${$env.APPROVAL_BASE_URL}/po-approval?t=${t}`;\nconst roleName = { ops_manager: 'ops manager', finance: 'finance' };\nconst rows = [...$('Time out, remind, hand to backup').all(), ...$('Ask for approvals').all()].map((i) => i.json).filter((r) => r.kind);\nconst counts = { request: 0, reminder: 0, escalated: 0, no_backup: 0, expired: 0, auto_approved: 0 };\nlet failed = 0;\nfor (const r of rows) {\n  counts[r.kind]++;\n  const what = `${r.po_number} for ${r.supplier}, ${money(r.po_total)} ex GST`;\n  const text = {\n    request: `${r.chat_handle} please approve ${what} (${r.lines}) as ${roleName[r.role]}: ${link(r.token)}`,\n    reminder: `${r.chat_handle} reminder: ${what} is still waiting for you. New link (the old one no longer works): ${link(r.token)}`,\n    escalated: `${r.chat_handle} ${r.lines} hasn't answered on ${what} in a working day. Can you approve it as ${roleName[r.role]}? ${link(r.token)}`,\n    no_backup: `${r.chat_handle} hasn't answered on ${what} and there is no backup ${roleName[r.role]}. It expires after 3 working days.`,\n    expired: `${what} got no answer in 3 working days, so it was not sent. Ask again with {\"rerequest\": \"${r.po_number}\"} on /webhook/ops/run/po-approvals, or change it.`,\n    auto_approved: `${what} (${r.lines}) is under $5,000, so it goes to the supplier without approval.`,\n  }[r.kind];\n  if (!(await post(text))) failed++;\n}\nreturn [{ json: { ...counts, chat_failed: failed } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n08",
+      "name": "Approved POs to send",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM v_pos_to_send ORDER BY id",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi14poapproval-n09",
+      "name": "Any to send?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Any to send?-c1",
+              "leftValue": "={{ !!$json.po_number }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi14poapproval-n10",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi14poapproval-n11",
+      "name": "Create them in Zoho Books",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// Puts each approved PO into Zoho Books and emails it to the supplier. Safe to run again:\n// it looks the PO up by our reference first, and only emails a PO that is still a draft.\nconst helpers = this.helpers;\nconst token = $('Get Zoho token').first().json.access_token;\nconst org = $env.ZOHO_BOOKS_ORG_ID;\nconst base = `${$env.ZOHO_API_URL}/books/v3`;\nasync function books(method, path, { qs = {}, body } = {}) {\n  let res;\n  try {\n    res = await helpers.httpRequest({ method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,\n      headers: { Authorization: `Zoho-oauthtoken ${token}` }, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000 });\n  } catch (e) { throw new Error(`Zoho Books ${method} ${path}: no answer (${e.message})`); }\n  if (res.statusCode >= 200 && res.statusCode < 300 && res.body && res.body.code === 0) return res.body;\n  throw new Error(`Zoho Books ${method} ${path}: HTTP ${res.statusCode} ${(res.body && res.body.message) || ''}`.trim());\n}\nconst pos = $('Approved POs to send').all().map((i) => i.json).filter((x) => x.po_number);\nconst results = [];\nif (!pos.length) return [{ json: { results } }];\nconst items = {};\nfor (let page = 1; ; page++) {\n  const r = await books('GET', '/items', { qs: { page, per_page: 200 } });\n  for (const it of r.items || []) if (it.sku) items[it.sku] = it.item_id;\n  if (!r.page_context || !r.page_context.has_more_page) break;\n}\nconst day = (offset) => new Date(Date.now() + offset * 86400000).toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });\nfor (const po of pos) {\n  try {\n    const missing = po.lines.filter((l) => !items[l.sku]).map((l) => l.sku);\n    if (missing.length) throw new Error(`not set up as items in Zoho Books: ${missing.join(', ')}`);\n    let vendor = ((await books('GET', '/contacts', { qs: { contact_name: po.supplier, contact_type: 'vendor' } })).contacts || [])[0];\n    if (!vendor) {\n      vendor = (await books('POST', '/contacts', { body: { contact_name: po.supplier, contact_type: 'vendor',\n        contact_persons: [{ email: po.supplier_email, is_primary_contact: true }] } })).contact;\n    }\n    let existing = ((await books('GET', '/purchaseorders', { qs: { reference_number: po.po_number } })).purchaseorders || [])\n      .find((x) => x.reference_number === po.po_number);\n    const made = existing || (await books('POST', '/purchaseorders', { body: {\n      vendor_id: vendor.contact_id, reference_number: po.po_number, date: day(0), delivery_date: day(po.lead_time_days),\n      line_items: po.lines.map((l) => ({ item_id: items[l.sku], rate: Number(l.unit_cost), quantity: l.qty })),\n      notes: 'Approved in Kivi Saunas ops. Please confirm the dispatch date.' } })).purchaseorder;\n    if (!existing || existing.status === 'draft') {\n      await books('POST', `/purchaseorders/${made.purchaseorder_id}/email`, { body: {\n        to_mail_ids: [po.supplier_email], subject: `Purchase order ${po.po_number} from Kivi Saunas`,\n        body: `Hello,\\n\\nPlease find purchase order ${po.po_number} attached. Kindly confirm the dispatch date.\\n\\nKivi Saunas purchasing` } });\n    }\n    results.push({ po_number: po.po_number, ok: true, books_po_id: made.purchaseorder_id,\n                   books_po_number: made.purchaseorder_number, already_in_books: !!existing, supplier: po.supplier, total: po.po_total });\n  } catch (e) {\n    results.push({ po_number: po.po_number, ok: false, error: e.message, supplier: po.supplier });\n  }\n}\nreturn [{ json: { results } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n12",
+      "name": "Mark them sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1980,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_record_po_sent($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.results)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n13",
+      "name": "Write the summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const m = $('Message the approvers').first().json;\nconst sent = $('Mark them sent').isExecuted ? $('Create them in Zoho Books').first().json.results : [];\nconst ok = sent.filter((r) => r.ok), bad = sent.filter((r) => !r.ok);\nconst text = `PO approvals: asked ${m.request}, reminded ${m.reminder}, handed to a backup ${m.escalated}, ` +\n             `expired ${m.expired}, under the limit ${m.auto_approved}; sent to suppliers ${ok.length}` +\n             (bad.length ? `, failed ${bad.length}: ` + bad.map((r) => `${r.po_number} (${r.error})`).join('; ') : '') + '.';\nreturn [{ json: { ...m, sent: ok.length, send_failed: bad.length, sent_pos: sent, text } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n14",
+      "name": "Log the run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2420,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['14 PO approvals', $execution.id, 'po_approvals', $('Write the summary').first().json.send_failed || $('Write the summary').first().json.chat_failed ? 'warn' : 'info', $('Write the summary').first().json.text, null, JSON.stringify($('Write the summary').first().json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n15",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        100
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Write the summary').first().json }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n16",
+      "name": "Open approval link",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        500
+      ],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "po-approval",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "5d0c2f4e-14aa-4b7e-9c11-000000000014"
+    },
+    {
+      "id": "kivi14poapproval-n17",
+      "name": "Look up the link",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        500
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kivi_po_approval_view($1) AS v",
+        "options": {
+          "queryReplacement": "={{ [String($json.query.t || '')] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n18",
+      "name": "Build the page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        500
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\n    const money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\n    const page = (title, body) => `<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\n<title>${esc(title)} \u00b7 Kivi Saunas</title><style>\n:root{--paper:#EBEBE8;--panel:#F5F5F3;--ink:#141414;--mute:#5C5C58;--hair:#C9C9C4;--signal:#C8211A}\n@media (prefers-color-scheme:dark){:root{--paper:#121212;--panel:#1B1B1B;--ink:#ECECE8;--mute:#9A9A95;--hair:#2E2E2C;--signal:#FF5A4E}}\n*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 \"IBM Plex Sans\",system-ui,sans-serif;font-variant-numeric:tabular-nums}\nmain{max-width:640px;margin:0 auto;padding:24px 16px 48px}\n.brand{font-weight:600;border-bottom:2px solid var(--ink);padding-bottom:8px;margin-bottom:24px}.brand span{font-weight:400;color:var(--mute)}\nh1{font-size:22px;font-weight:600;margin:0 0 4px}p{margin:8px 0}.mute{color:var(--mute)}.bad{color:var(--signal)}\ntable{width:100%;border-collapse:collapse;margin:16px 0;background:var(--panel)}td,th{text-align:left;padding:10px 8px;border-bottom:1px solid var(--hair)}\nth{font-weight:500;color:var(--mute);font-size:13px}.n{text-align:right}tfoot td{border-top:2px solid var(--ink);border-bottom:0;font-weight:600}\nlabel{display:block;font-size:13px;color:var(--mute);margin:16px 0 4px}textarea{width:100%;min-height:72px;font:inherit;color:inherit;background:var(--panel);border:1px solid var(--hair);border-radius:0;padding:8px}\n.row{display:flex;gap:8px;margin-top:16px;flex-wrap:wrap}button{min-height:44px;padding:0 20px;font:inherit;font-weight:600;border:2px solid var(--ink);border-radius:0;cursor:pointer;background:var(--ink);color:var(--paper)}\nbutton.ghost{background:transparent;color:var(--ink)}:focus-visible{outline:2px solid var(--signal);outline-offset:2px}\n</style></head><body><main><div class=\"brand\">Kivi Saunas <span>/ Purchase order approval</span></div>${body}</main></body></html>`;\n\n    const v = $json.v;\n    const t = String($('Open approval link').first().json.query.t || '');\n    let html, status = 200;\n    if (!v.found) {\n      status = 404;\n      html = page('Link not found', `<h1>This link doesn't work</h1><p>It may have been replaced by a reminder. Use the newest link in chat.</p>`);\n    } else if (v.status !== 'pending' || !v.current) {\n      html = page(v.po_number, `<h1>${esc(v.po_number)} is no longer waiting for you</h1>\n        <p class=\"mute\">${v.current ? `This request is ${esc(v.status)}.` : 'The PO changed after you were asked. You will get a new link.'}</p>`);\n    } else {\n      const rows = v.lines.map((l) => `<tr><td>${esc(l.name)}<br><span class=\"mute\">${esc(l.sku)}</span></td><td class=\"n\">${l.qty}</td><td class=\"n\">${money(l.unit_cost)}</td><td class=\"n\">${money(l.qty * l.unit_cost)}</td></tr>`).join('');\n      html = page(v.po_number, `<h1>${esc(v.po_number)} \u00b7 ${esc(v.supplier)}</h1>\n        <p class=\"mute\">${esc(v.approver)}, approving as ${v.role === 'finance' ? 'finance' : 'ops manager'}. Created by ${esc(v.created_by)}.</p>\n        <table><thead><tr><th>Item</th><th class=\"n\">Qty</th><th class=\"n\">Unit</th><th class=\"n\">Line</th></tr></thead>\n        <tbody>${rows}</tbody><tfoot><tr><td colspan=\"3\">Total ex GST</td><td class=\"n\">${money(v.po_total)}</td></tr></tfoot></table>\n        <form method=\"post\"><input type=\"hidden\" name=\"t\" value=\"${esc(t)}\">\n        <label for=\"c\">Comment (optional; the team sees it in chat)</label><textarea id=\"c\" name=\"comment\" maxlength=\"500\"></textarea>\n        <div class=\"row\"><button name=\"decision\" value=\"approve\">Approve ${esc(v.po_number)}</button>\n        <button class=\"ghost\" name=\"decision\" value=\"reject\">Reject</button></div></form>`);\n    }\n    return [{ json: { html, status } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n19",
+      "name": "Show the page",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        500
+      ],
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": "={{ $json.status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n20",
+      "name": "Approve or reject",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        800
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "po-approval",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "5d0c2f4e-14aa-4b7e-9c11-000000000015"
+    },
+    {
+      "id": "kivi14poapproval-n21",
+      "name": "Record the decision",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        800
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kivi_po_decide($1, $2, $3) AS d",
+        "options": {
+          "queryReplacement": "={{ [String($json.body.t || ''), String($json.body.decision || ''), ($json.body.comment || '').slice(0, 500) || null] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n22",
+      "name": "Tell the team",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        800
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\n    const money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\n    const page = (title, body) => `<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\n<title>${esc(title)} \u00b7 Kivi Saunas</title><style>\n:root{--paper:#EBEBE8;--panel:#F5F5F3;--ink:#141414;--mute:#5C5C58;--hair:#C9C9C4;--signal:#C8211A}\n@media (prefers-color-scheme:dark){:root{--paper:#121212;--panel:#1B1B1B;--ink:#ECECE8;--mute:#9A9A95;--hair:#2E2E2C;--signal:#FF5A4E}}\n*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 \"IBM Plex Sans\",system-ui,sans-serif;font-variant-numeric:tabular-nums}\nmain{max-width:640px;margin:0 auto;padding:24px 16px 48px}\n.brand{font-weight:600;border-bottom:2px solid var(--ink);padding-bottom:8px;margin-bottom:24px}.brand span{font-weight:400;color:var(--mute)}\nh1{font-size:22px;font-weight:600;margin:0 0 4px}p{margin:8px 0}.mute{color:var(--mute)}.bad{color:var(--signal)}\ntable{width:100%;border-collapse:collapse;margin:16px 0;background:var(--panel)}td,th{text-align:left;padding:10px 8px;border-bottom:1px solid var(--hair)}\nth{font-weight:500;color:var(--mute);font-size:13px}.n{text-align:right}tfoot td{border-top:2px solid var(--ink);border-bottom:0;font-weight:600}\nlabel{display:block;font-size:13px;color:var(--mute);margin:16px 0 4px}textarea{width:100%;min-height:72px;font:inherit;color:inherit;background:var(--panel);border:1px solid var(--hair);border-radius:0;padding:8px}\n.row{display:flex;gap:8px;margin-top:16px;flex-wrap:wrap}button{min-height:44px;padding:0 20px;font:inherit;font-weight:600;border:2px solid var(--ink);border-radius:0;cursor:pointer;background:var(--ink);color:var(--paper)}\nbutton.ghost{background:transparent;color:var(--ink)}:focus-visible{outline:2px solid var(--signal);outline-offset:2px}\n</style></head><body><main><div class=\"brand\">Kivi Saunas <span>/ Purchase order approval</span></div>${body}</main></body></html>`;\n\n    const this_ = this;\n\n    async function post(text) {\n      try {\n        await this_.helpers.httpRequest({ method: 'POST', url: $env.CHAT_WEBHOOK_URL, body: { text }, json: true, timeout: 10000 });\n        return true;\n      } catch (e) { return false; }\n    }\n\n    const d = $json.d;\n    const say = {\n      fully_approved: [`${d.po_number} is approved`, `${d.by} approved ${d.po_number}. It goes to Zoho Books and the supplier now.`],\n      approved_waiting: [`Thanks, ${d.po_number} is approved by you`, `${d.by} approved ${d.po_number}. Still waiting for ${(d.waiting_for || []).join(' and ').replace('ops_manager', 'the ops manager')}.`],\n      rejected: [`${d.po_number} is rejected`, `${d.by} rejected ${d.po_number}${d.comment ? ': \"' + d.comment + '\"' : ''}. It stays a draft: change it and it will be asked again.`],\n      po_changed: [`${d.po_number} changed`, null],\n      expired: [`${d.po_number} expired`, null],\n      not_allowed: [`You can't approve ${d.po_number}`, null],\n    }[d.result] || (String(d.result).startsWith('already_') ? [`${d.po_number} was already answered`, null] : ['This link no longer works', null]);\n    if (say[1]) await post(say[1]);\n    const detail = {\n      fully_approved: 'It will be in Zoho Books and emailed to the supplier in a moment.',\n      approved_waiting: 'The PO is sent once the other approval is in.',\n      rejected: 'The team has been told in chat.',\n      po_changed: 'Someone changed the PO after you were asked. You will get a new link for the new version.',\n      expired: 'No answer came in 3 working days, so it timed out. Ops can ask again.',\n      not_allowed: 'You created this PO, so someone else has to approve it.',\n    }[d.result] || 'It was already answered, or replaced by a newer link.';\n    return [{ json: { ...d, html: page(say[0], `<h1>${esc(say[0])}</h1><p class=\"mute\">${esc(detail)}</p>`) } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n23",
+      "name": "Show the result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        800
+      ],
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": "={{ 200 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n24",
+      "name": "Log the decision",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        800
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['14 PO approvals', $execution.id, 'po_decision', ['fully_approved', 'approved_waiting', 'rejected'].includes($('Tell the team').first().json.result) ? 'info' : 'warn', 'PO decision: ' + $('Tell the team').first().json.result + ' ' + ($('Tell the team').first().json.po_number || ''), $('Tell the team').first().json.po_number || null, JSON.stringify($('Record the decision').first().json.d)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi14poapproval-n25",
+      "name": "Fully approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        800
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Fully approved?-c1",
+              "leftValue": "={{ $('Tell the team').first().json.result === 'fully_approved' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi14poapproval-n26",
+      "name": "Approved POs to send (after a decision)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        800
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM v_pos_to_send ORDER BY id",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi14poapproval-n27",
+      "name": "Any to send? (after a decision)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        800
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Any to send? (after a decision)-c1",
+              "leftValue": "={{ !!$json.po_number }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi14poapproval-n28",
+      "name": "Get Zoho token (after a decision)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1760,
+        700
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi14poapproval-n29",
+      "name": "Create them in Zoho Books (after a decision)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        700
+      ],
+      "parameters": {
+        "jsCode": "// Puts each approved PO into Zoho Books and emails it to the supplier. Safe to run again:\n// it looks the PO up by our reference first, and only emails a PO that is still a draft.\nconst helpers = this.helpers;\nconst token = $('Get Zoho token (after a decision)').first().json.access_token;\nconst org = $env.ZOHO_BOOKS_ORG_ID;\nconst base = `${$env.ZOHO_API_URL}/books/v3`;\nasync function books(method, path, { qs = {}, body } = {}) {\n  let res;\n  try {\n    res = await helpers.httpRequest({ method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,\n      headers: { Authorization: `Zoho-oauthtoken ${token}` }, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000 });\n  } catch (e) { throw new Error(`Zoho Books ${method} ${path}: no answer (${e.message})`); }\n  if (res.statusCode >= 200 && res.statusCode < 300 && res.body && res.body.code === 0) return res.body;\n  throw new Error(`Zoho Books ${method} ${path}: HTTP ${res.statusCode} ${(res.body && res.body.message) || ''}`.trim());\n}\nconst pos = $('Approved POs to send (after a decision)').all().map((i) => i.json).filter((x) => x.po_number);\nconst results = [];\nif (!pos.length) return [{ json: { results } }];\nconst items = {};\nfor (let page = 1; ; page++) {\n  const r = await books('GET', '/items', { qs: { page, per_page: 200 } });\n  for (const it of r.items || []) if (it.sku) items[it.sku] = it.item_id;\n  if (!r.page_context || !r.page_context.has_more_page) break;\n}\nconst day = (offset) => new Date(Date.now() + offset * 86400000).toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });\nfor (const po of pos) {\n  try {\n    const missing = po.lines.filter((l) => !items[l.sku]).map((l) => l.sku);\n    if (missing.length) throw new Error(`not set up as items in Zoho Books: ${missing.join(', ')}`);\n    let vendor = ((await books('GET', '/contacts', { qs: { contact_name: po.supplier, contact_type: 'vendor' } })).contacts || [])[0];\n    if (!vendor) {\n      vendor = (await books('POST', '/contacts', { body: { contact_name: po.supplier, contact_type: 'vendor',\n        contact_persons: [{ email: po.supplier_email, is_primary_contact: true }] } })).contact;\n    }\n    let existing = ((await books('GET', '/purchaseorders', { qs: { reference_number: po.po_number } })).purchaseorders || [])\n      .find((x) => x.reference_number === po.po_number);\n    const made = existing || (await books('POST', '/purchaseorders', { body: {\n      vendor_id: vendor.contact_id, reference_number: po.po_number, date: day(0), delivery_date: day(po.lead_time_days),\n      line_items: po.lines.map((l) => ({ item_id: items[l.sku], rate: Number(l.unit_cost), quantity: l.qty })),\n      notes: 'Approved in Kivi Saunas ops. Please confirm the dispatch date.' } })).purchaseorder;\n    if (!existing || existing.status === 'draft') {\n      await books('POST', `/purchaseorders/${made.purchaseorder_id}/email`, { body: {\n        to_mail_ids: [po.supplier_email], subject: `Purchase order ${po.po_number} from Kivi Saunas`,\n        body: `Hello,\\n\\nPlease find purchase order ${po.po_number} attached. Kindly confirm the dispatch date.\\n\\nKivi Saunas purchasing` } });\n    }\n    results.push({ po_number: po.po_number, ok: true, books_po_id: made.purchaseorder_id,\n                   books_po_number: made.purchaseorder_number, already_in_books: !!existing, supplier: po.supplier, total: po.po_total });\n  } catch (e) {\n    results.push({ po_number: po.po_number, ok: false, error: e.message, supplier: po.supplier });\n  }\n}\nreturn [{ json: { results } }];\n"
+      }
+    },
+    {
+      "id": "kivi14poapproval-n30",
+      "name": "Mark them sent (after a decision)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2200,
+        700
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_record_po_sent($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.results)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Approved POs to send": {
+      "main": [
+        [
+          {
+            "node": "Any to send?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any to send?": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write the summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Create them in Zoho Books",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create them in Zoho Books": {
+      "main": [
+        [
+          {
+            "node": "Mark them sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Time out, remind, hand to backup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Time out, remind, hand to backup": {
+      "main": [
+        [
+          {
+            "node": "Ask for approvals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask for approvals": {
+      "main": [
+        [
+          {
+            "node": "Message the approvers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message the approvers": {
+      "main": [
+        [
+          {
+            "node": "Approved POs to send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark them sent": {
+      "main": [
+        [
+          {
+            "node": "Write the summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write the summary": {
+      "main": [
+        [
+          {
+            "node": "Log the run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the run": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open approval link": {
+      "main": [
+        [
+          {
+            "node": "Look up the link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Look up the link": {
+      "main": [
+        [
+          {
+            "node": "Build the page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build the page": {
+      "main": [
+        [
+          {
+            "node": "Show the page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approve or reject": {
+      "main": [
+        [
+          {
+            "node": "Record the decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record the decision": {
+      "main": [
+        [
+          {
+            "node": "Tell the team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell the team": {
+      "main": [
+        [
+          {
+            "node": "Show the result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Show the result": {
+      "main": [
+        [
+          {
+            "node": "Log the decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the decision": {
+      "main": [
+        [
+          {
+            "node": "Fully approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved POs to send (after a decision)": {
+      "main": [
+        [
+          {
+            "node": "Any to send? (after a decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any to send? (after a decision)": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token (after a decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token (after a decision)": {
+      "main": [
+        [
+          {
+            "node": "Create them in Zoho Books (after a decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create them in Zoho Books (after a decision)": {
+      "main": [
+        [
+          {
+            "node": "Mark them sent (after a decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fully approved?": {
+      "main": [
+        [
+          {
+            "node": "Approved POs to send (after a decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

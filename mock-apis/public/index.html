@@ -3,94 +3,257 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kivi Saunas · Operations status</title>
+<meta name="color-scheme" content="light dark">
+<title>Kivi Saunas · Operations</title>
 <style>
+  @font-face { font-family: "Plex"; src: url("/fonts/plex-sans-400.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+  @font-face { font-family: "Plex"; src: url("/fonts/plex-sans-500.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+  @font-face { font-family: "Plex"; src: url("/fonts/plex-sans-600.woff2") format("woff2"); font-weight: 600; font-display: swap; }
+
+  /* Tokens. One accent, used only for things that are wrong. */
   :root {
-    --bg: #f6f4f1; --card: #ffffff; --ink: #1f2328; --muted: #6b6f76; --line: #e4e0da;
-    --high: #b42318; --medium: #b54708; --low: #475467; --ok: #067647; --accent: #8a4b2a;
+    --paper: #EBEBE8; --panel: #F5F5F3; --ink: #141414; --mute: #5C5C58; --hair: #C9C9C4;
+    --signal: #C8211A;
+    --rule: 2px solid var(--ink); --line: 1px solid var(--hair);
+    --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s6: 24px; --s8: 32px; --s12: 48px;
+    --font: "Plex", "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #16181c; --card: #1f2227; --ink: #eceae6; --muted: #9a9ea6; --line: #2e3238;
-            --high: #f97066; --medium: #fdb022; --low: #98a2b3; --ok: #47cd89; --accent: #e3a27a; }
+    :root { --paper: #121212; --panel: #1B1B1B; --ink: #ECECE8; --mute: #9A9A95; --hair: #2E2E2C; --signal: #FF5A4E; }
   }
+
   * { box-sizing: border-box; }
-  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
-  header { padding: 20px 24px 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font-size: 20px; }
-  h1 span { color: var(--accent); }
-  .muted { color: var(--muted); font-size: 13px; }
-  main { padding: 8px 24px 32px; display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
-  .kpi { grid-column: span 4; }
-  .kpi .value { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .wide { grid-column: span 6; }
-  .full { grid-column: span 12; }
-  @media (max-width: 800px) { .kpi, .wide { grid-column: span 12; } }
-  h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 500; }
-  td.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid currentColor; }
-  .high { color: var(--high); } .medium { color: var(--medium); } .low, .info { color: var(--low); }
-  .warn { color: var(--medium); } .error { color: var(--high); } .ok { color: var(--ok); }
-  #error { display: none; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 15px/1.45 var(--font);
+         font-variant-numeric: tabular-nums; }
+  main { max-width: 1240px; margin: 0 auto; padding: var(--s6) var(--s6) var(--s12); }
+  h1, h2, p { margin: 0; }
+  button { font: inherit; }
+  :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+  .mute { color: var(--mute); }
+
+  /* Header: name, one status line, one action */
+  header { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: var(--s4);
+           border-bottom: var(--rule); padding-bottom: var(--s3); }
+  .brand { display: flex; align-items: center; gap: var(--s2); font-size: 17px; }
+  .brand b { font-weight: 600; }
+  .brand .mark { width: 12px; height: 12px; background: var(--ink); }
+  .state { display: flex; align-items: center; margin-top: var(--s2); font-size: 15px; font-weight: 500; }
+  .updated { font-size: 13px; margin-top: 2px; }
+  .btn { min-height: 44px; padding: 0 var(--s4); border: 2px solid var(--ink); border-radius: 0; background: transparent;
+         color: var(--ink); font-weight: 500; cursor: pointer; }
+  .btn:hover { background: var(--ink); color: var(--paper); }
+  .btn[aria-busy="true"] { color: var(--mute); border-color: var(--mute); background: transparent; cursor: progress; }
+
+  .banner { display: none; margin-top: var(--s4); padding: var(--s3) var(--s4); border: 2px solid var(--signal);
+            background: var(--panel); align-items: center; justify-content: space-between; gap: var(--s4); }
+  .banner.on { display: flex; }
+
+  /* Square markers. Shape carries the meaning too, not only colour. */
+  .sq { display: inline-block; flex: none; width: 10px; height: 10px; vertical-align: 0; margin-right: var(--s2); }
+  .sq.bad { background: var(--signal); }
+  .sq.warn { border: 2px solid var(--signal); }
+  .sq.ok { border: 1px solid var(--mute); }
+
+  /* Numbers */
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: var(--line); }
+  .kpi { padding: var(--s4) var(--s4) var(--s4) 0; }
+  .kpi + .kpi { border-left: var(--line); padding-left: var(--s4); }
+  .kpi .label { font-size: 13px; color: var(--mute); }
+  .kpi .value { font-size: 28px; font-weight: 500; line-height: 1.2; margin-top: var(--s1); }
+  .kpi .value.bad { color: var(--signal); }
+
+  /* Sections */
+  section { margin-top: var(--s8); }
+  section > h2 { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s4);
+                 font-size: 15px; font-weight: 600; border-bottom: var(--rule); padding-bottom: var(--s2); }
+  section > h2 span { font-size: 13px; font-weight: 400; color: var(--mute); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s8); }
+
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; font-weight: 500; color: var(--mute); padding: var(--s2) var(--s3) var(--s2) 0; border-bottom: var(--line); }
+  td { padding: var(--s3) var(--s3) var(--s3) 0; border-bottom: var(--line); vertical-align: top; }
+  th:last-child, td:last-child { padding-right: 0; }
+  .n { text-align: right; white-space: nowrap; }
+  .nowrap { white-space: nowrap; }
+  .count { font-weight: 600; }
+  .next { color: var(--mute); }
+  td.step { padding-left: var(--s6); }
+  td.empty { color: var(--mute); }
+  .lvl { display: inline-flex; align-items: center; white-space: nowrap; }
+
+  footer { margin-top: var(--s12); padding-top: var(--s3); border-top: var(--line); font-size: 13px; color: var(--mute); }
+
+  @media (max-width: 900px) {
+    .cols { grid-template-columns: 1fr; gap: 0; }
+    .kpis { grid-template-columns: 1fr 1fr; }
+    .kpi:nth-child(3) { border-left: 0; padding-left: 0; }
+    .kpi:nth-child(n+3) { border-top: var(--line); }
+  }
+  @media (max-width: 600px) {
+    main { padding: var(--s4) var(--s4) var(--s8); }
+    header { grid-template-columns: 1fr; }
+    .btn.refresh { width: 100%; }
+    .kpi .value { font-size: 24px; }
+    /* tables become stacked rows */
+    table.stack thead { display: none; }
+    table.stack tr { display: grid; grid-template-columns: 1fr auto; gap: 2px var(--s3); padding: var(--s3) 0; border-bottom: var(--line); }
+    table.stack td, table.stack td.step { border: 0; padding: 0; }
+    table.stack td.wide { grid-column: 1 / -1; }
+    table.stack td.n { text-align: right; }
+    table.three tr { grid-template-columns: 1fr auto auto; }
+    table.log tr { grid-auto-flow: dense; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 </head>
 <body>
-<header>
-  <h1><span>Kivi Saunas</span> · operations status</h1>
-  <span class="muted" id="updated">Loading…</span>
-  <span class="muted">Demo data · fictional company</span>
-</header>
 <main>
-  <div class="card full error" id="error"></div>
-  <div class="card kpi"><h2>Orders today</h2><div class="value" id="orders-today">–</div></div>
-  <div class="card kpi"><h2>Orders, last 7 days</h2><div class="value" id="orders-7d">–</div></div>
-  <div class="card kpi"><h2>Revenue, last 7 days (inc GST)</h2><div class="value" id="revenue-7d">–</div></div>
-  <div class="card wide">
-    <h2>Open data issues</h2>
-    <table><thead><tr><th>Check</th><th>Severity</th><th class="num">Open</th></tr></thead><tbody id="issues"></tbody></table>
+  <header>
+    <div>
+      <div class="brand"><span class="mark" aria-hidden="true"></span><b>Kivi Saunas</b><span class="mute">/ Operations</span></div>
+      <p class="state" id="state" role="status" aria-live="polite">Loading</p>
+      <p class="updated mute" id="updated">&nbsp;</p>
+    </div>
+    <button class="btn refresh" id="refresh" type="button">Refresh</button>
+  </header>
+
+  <div class="banner" id="error" role="alert">
+    <span id="error-text"></span>
+    <button class="btn" id="retry" type="button">Retry</button>
   </div>
-  <div class="card wide">
-    <h2>Workflows: last activity</h2>
-    <table><thead><tr><th>Workflow</th><th>When</th><th>Last message</th></tr></thead><tbody id="workflows"></tbody></table>
+
+  <div class="kpis" aria-label="Sales">
+    <div class="kpi"><div class="label">Orders today</div><div class="value" id="orders-today">–</div></div>
+    <div class="kpi"><div class="label">Orders, last 7 days</div><div class="value" id="orders-7d">–</div></div>
+    <div class="kpi"><div class="label">Revenue, last 7 days, inc GST</div><div class="value" id="revenue-7d">–</div></div>
+    <div class="kpi"><div class="label">Open data issues</div><div class="value" id="issue-count">–</div></div>
   </div>
-  <div class="card full">
-    <h2>Recent warnings and errors</h2>
-    <table><thead><tr><th>When</th><th>Workflow</th><th>Level</th><th>Message</th></tr></thead><tbody id="problems"></tbody></table>
+
+  <section aria-labelledby="h-waiting">
+    <h2 id="h-waiting">Waiting on a person <span id="waiting-total"></span></h2>
+    <table class="stack">
+      <thead><tr><th style="width:38%">What</th><th class="n" style="width:80px">Count</th><th style="padding-left:var(--s6)">Next step</th></tr></thead>
+      <tbody id="waiting"></tbody>
+    </table>
+  </section>
+
+  <div class="cols">
+    <section aria-labelledby="h-issues">
+      <h2 id="h-issues">Open data issues <span>from the nightly checks</span></h2>
+      <table class="stack three">
+        <thead><tr><th>Check</th><th>Severity</th><th class="n">Rows</th></tr></thead>
+        <tbody id="issues"></tbody>
+      </table>
+    </section>
+    <section aria-labelledby="h-workflows">
+      <h2 id="h-workflows">Workflows <span>last thing each one logged</span></h2>
+      <table class="stack three">
+        <thead><tr><th>Workflow</th><th>Last run</th><th class="n">Result</th></tr></thead>
+        <tbody id="workflows"></tbody>
+      </table>
+    </section>
   </div>
+
+  <section aria-labelledby="h-problems">
+    <h2 id="h-problems">Warnings and errors <span>newest first</span></h2>
+    <table class="stack log">
+      <thead><tr><th>When</th><th>Workflow</th><th>Level</th><th>Message</th></tr></thead>
+      <tbody id="problems"></tbody>
+    </table>
+  </section>
+
+  <footer>Demo data. Kivi Saunas is a made-up company. The page refreshes every 30 seconds.</footer>
 </main>
+
 <script src="/config.js"></script>
 <script>
   const $ = (id) => document.getElementById(id);
-  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const when = (t) => new Date(t).toLocaleString('en-AU', { timeZone: 'Australia/Sydney', dateStyle: 'medium', timeStyle: 'short' });
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const tz = 'Australia/Sydney';
+  const when = (t) => new Date(t).toLocaleString('en-AU', { timeZone: tz, day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+  const clock = (t) => new Date(t).toLocaleTimeString('en-AU', { timeZone: tz, hour: 'numeric', minute: '2-digit' });
   const aud = new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD', maximumFractionDigits: 0 });
+  const num = new Intl.NumberFormat('en-AU');
+  const ago = (t) => {
+    const m = Math.round((Date.now() - new Date(t)) / 60000);
+    if (m < 1) return 'just now';
+    if (m < 60) return `${m} min ago`;
+    const h = Math.round(m / 60);
+    if (h < 24) return `${h} h ago`;
+    return when(t);
+  };
+  const words = (s) => { const t = String(s || '').replace(/_/g, ' '); return t.charAt(0).toUpperCase() + t.slice(1); };
+  const marker = (level) => ({ error: 'bad', high: 'bad', warn: 'warn', medium: 'warn' }[level] || 'ok');
+  const levelWord = { error: 'Error', warn: 'Warning', info: 'OK' };
+  const empty = (cols, text) => `<tr><td class="empty wide" colspan="${cols}">${text}</td></tr>`;
 
+  let busy = false;
   async function load() {
+    if (busy) return;
+    busy = true;
+    $('refresh').setAttribute('aria-busy', 'true');
+    $('refresh').textContent = 'Refreshing';
     try {
-      const res = await fetch(window.KIVI_STATUS_URL);
-      if (!res.ok) throw new Error(`Status API returned ${res.status}`);
-      const s = await res.json();
-      $('error').style.display = 'none';
-      $('updated').textContent = 'Updated ' + when(s.generated_at) + ' Sydney time';
-      $('orders-today').textContent = s.orders_today;
-      $('orders-7d').textContent = s.orders_7d;
-      $('revenue-7d').textContent = aud.format(s.revenue_7d);
-      $('issues').innerHTML = s.open_issues.length
-        ? s.open_issues.map((i) => `<tr><td>${esc(i.check_name)}</td><td><span class="pill ${esc(i.severity)}">${esc(i.severity)}</span></td><td class="num">${i.n}</td></tr>`).join('')
-        : '<tr><td colspan="3" class="ok">No open issues</td></tr>';
-      $('workflows').innerHTML = s.workflows.map((w) =>
-        `<tr><td>${esc(w.workflow)}</td><td>${when(w.last_activity)}</td><td class="${esc(w.level)}">${esc(w.message)}</td></tr>`).join('');
-      $('problems').innerHTML = s.recent_problems.length
-        ? s.recent_problems.map((p) => `<tr><td>${when(p.created_at)}</td><td>${esc(p.workflow)}</td><td class="${esc(p.level)}">${esc(p.level)}</td><td>${esc(p.message)}</td></tr>`).join('')
-        : '<tr><td colspan="4" class="ok">Nothing in the log</td></tr>';
+      const res = await fetch(window.KIVI_STATUS_URL, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`the status workflow answered ${res.status}`);
+      render(await res.json());
+      $('error').classList.remove('on');
     } catch (e) {
-      $('error').style.display = 'block';
-      $('error').textContent = 'Could not load status: ' + e.message + '. Is n8n running and workflow 07 published?';
+      $('error-text').textContent = `Couldn't load the status: ${e.message}. Check that n8n is running and workflow 07 is published.`;
+      $('error').classList.add('on');
+      $('state').innerHTML = '<span class="sq bad" aria-hidden="true"></span>Status unknown';
+    } finally {
+      busy = false;
+      $('refresh').removeAttribute('aria-busy');
+      $('refresh').textContent = 'Refresh';
     }
   }
+
+  function render(s) {
+    const issues = s.open_issues || [];
+    const waiting = (s.waiting || []).filter((w) => w.n > 0);
+    const problems = s.recent_problems || [];
+    const high = issues.filter((i) => i.severity === 'high').length;
+    const failing = (s.workflows || []).filter((w) => w.level === 'error').length;
+    const waitingTotal = waiting.reduce((a, w) => a + Number(w.n), 0);
+
+    // One status line for the whole page
+    const parts = [];
+    if (failing) parts.push(`${failing} workflow${failing > 1 ? 's' : ''} failing`);
+    if (high) parts.push(`${high} high data issue${high > 1 ? 's' : ''}`);
+    if (waitingTotal) parts.push(`${num.format(waitingTotal)} item${waitingTotal > 1 ? 's' : ''} waiting on a person`);
+    $('state').innerHTML = (failing || high)
+      ? `<span class="sq bad" aria-hidden="true"></span>Needs attention: ${esc(parts.join(', '))}`
+      : `<span class="sq ok" aria-hidden="true"></span>Running${waitingTotal ? '. ' + esc(parts.join(', ')) : ''}`;
+    $('updated').textContent = `Updated ${clock(s.generated_at)} Sydney time`;
+
+    $('orders-today').textContent = num.format(s.orders_today);
+    $('orders-7d').textContent = num.format(s.orders_7d);
+    $('revenue-7d').textContent = aud.format(s.revenue_7d);
+    $('issue-count').textContent = num.format(issues.length);
+    $('issue-count').classList.toggle('bad', high > 0);
+
+    $('waiting-total').textContent = waiting.length ? `${num.format(waitingTotal)} in ${waiting.length} queues` : '';
+    $('waiting').innerHTML = waiting.length
+      ? waiting.map((w) => `<tr><td>${esc(w.label)}</td><td class="n count">${num.format(w.n)}</td><td class="next wide step">${esc(w.next_step)}</td></tr>`).join('')
+      : empty(3, s.waiting ? 'Nothing is waiting on a person.' : 'This version of workflow 07 does not report queues yet.');
+
+    $('issues').innerHTML = issues.length
+      ? issues.map((i) => `<tr><td>${esc(words(i.check_name))}</td><td><span class="lvl"><span class="sq ${marker(i.severity)}" aria-hidden="true"></span>${esc(words(i.severity))}</span></td><td class="n">${num.format(i.n)}</td></tr>`).join('')
+      : empty(3, 'No open issues.');
+
+    $('workflows').innerHTML = (s.workflows || []).length
+      ? s.workflows.map((w) => `<tr><td>${esc(w.workflow)}</td><td class="nowrap mute" title="${esc(when(w.last_activity))}">${esc(ago(w.last_activity))}</td><td class="n"><span class="lvl"><span class="sq ${marker(w.level)}" aria-hidden="true"></span>${esc(levelWord[w.level] || words(w.level))}</span></td></tr>`).join('')
+      : empty(3, 'No workflow has logged anything yet.');
+
+    $('problems').innerHTML = problems.length
+      ? problems.map((p) => `<tr><td class="nowrap mute">${esc(when(p.created_at))}</td><td class="wide">${esc(p.workflow)}</td><td class="n"><span class="lvl"><span class="sq ${marker(p.level)}" aria-hidden="true"></span>${esc(levelWord[p.level] || words(p.level))}</span></td><td class="wide">${esc(p.message)}</td></tr>`).join('')
+      : empty(4, 'Nothing in the log.');
+  }
+
+  $('refresh').addEventListener('click', load);
+  $('retry').addEventListener('click', load);
   load();
   setInterval(load, 30000);
 </script>

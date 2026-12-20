@@ -927,6 +927,257 @@ check("db layer: the read-only login has a statement timeout", not ok and "state
 out = sql("SELECT analytics.run_readonly('SELECT 1', 100000, 10)")
 check("db layer: run_readonly() refuses to run on a login that can write", '"stage": "guard"' in out, out)
 
+# ---------------------------------------------------------------------------------
+print("\n14 PO approvals (approve in chat, chase, hand to a backup, then Zoho Books)")
+import datetime as _dt
+import re as _re
+from zoneinfo import ZoneInfo as _Zone
+
+_syd = _Zone("Australia/Sydney")
+_holidays = set(sql("SELECT day::text FROM public_holidays").split())
+_d = _dt.date.today() + _dt.timedelta(days=8)
+while _d.weekday() != 0 or any(str(_d + _dt.timedelta(days=i)) in _holidays for i in range(4)):
+    _d += _dt.timedelta(days=1)
+
+
+def at(day_offset, hh, mm=0):
+    """A time in the approval week (Monday = 0), in Sydney. It's in the future, so a click now never looks late."""
+    return _dt.datetime.combine(_d + _dt.timedelta(days=day_offset), _dt.time(hh, mm), _syd).isoformat()
+
+
+def approvals(now=None, **extra):
+    return http("POST", f"{N8N}/ops/run/po-approvals", {"now": now, **extra}, OPS_KEY, timeout=120)[1]
+
+
+def new_chat(since):
+    return [m["text"] for m in chat_messages()[since:]]
+
+
+def link_for(texts, handle, po):
+    for t in reversed(texts):   # the newest link wins (reminders replace links)
+        if t.startswith(handle) and po in t and "po-approval?t=" in t:
+            return _re.search(r"t=([0-9a-f]+)", t).group(1)
+    return None
+
+
+def open_link(token):
+    return http("GET", f"{N8N}/po-approval?t={token}")
+
+
+def decide(token, decision, comment=""):
+    raw = urllib.parse.urlencode({"t": token, "decision": decision, "comment": comment}).encode()
+    return http("POST", f"{N8N}/po-approval", headers={"Content-Type": "application/x-www-form-urlencoded"}, raw=raw)
+
+
+def make_po(number, qty, unit_cost, created_by="manual", supplier=1):
+    sql(f"WITH po AS (INSERT INTO purchase_orders (po_number, supplier_id, status, created_by) "
+        f"VALUES ('{number}', {supplier}, 'draft', '{created_by}') RETURNING id) "
+        f"INSERT INTO po_lines (po_id, sku, qty, unit_cost) SELECT id, 'KS-HTR-6KW', {qty}, {unit_cost} FROM po")
+
+
+def books_pos(ref):
+    return [p for p in http("GET", f"{MOCK}/admin/books/purchaseorders")[1]["purchaseorders"] if p["reference_number"] == ref]
+
+
+import urllib.parse  # noqa: E402
+
+make_po("PO-9100", 50, 1200, created_by="n8n:04-low-stock")      # $60,000: ops manager and finance
+make_po("PO-9101", 8, 1000, created_by="Priya Shah")             # $8,000: ops manager, but Priya made it
+make_po("PO-9102", 9, 1000)                                       # $9,000: nobody will answer
+mark = len(chat_messages())
+r = approvals(at(0, 10))
+msgs = new_chat(mark)
+p1, m1 = link_for(msgs, "@priya", "PO-9100"), link_for(msgs, "@mei", "PO-9100")
+check("a $60,000 PO asks the ops manager and finance, each with their own link", bool(p1 and m1 and p1 != m1), msgs)
+check("the person who made a PO isn't asked to approve it (Tom is asked instead of Priya)",
+      link_for(msgs, "@tom", "PO-9101") and not link_for(msgs, "@priya", "PO-9101"), msgs)
+check("only a hash of each link is stored", sql(f"SELECT count(*) FROM po_approvals WHERE token_hash IN ('{p1}', '{m1}')") == "0"
+      and sql(f"SELECT count(*) FROM po_approvals WHERE token_hash = encode(sha256('{p1}'::bytea), 'hex')") == "1")
+
+status, page = open_link(p1)
+check("opening the link shows the PO and changes nothing (a chat link preview can't approve)",
+      status == 200 and "PO-9100" in page and "Approve PO-9100" in page
+      and sql("SELECT count(*) FROM po_approvals a JOIN purchase_orders p ON p.id = a.po_id WHERE p.po_number = 'PO-9100' AND a.status = 'pending'") == "2",
+      (status, page[:200]))
+check("an unknown link gets a 404 page", open_link("0" * 64)[0] == 404)
+
+sql("UPDATE po_lines SET qty = 51 WHERE po_id = (SELECT id FROM purchase_orders WHERE po_number = 'PO-9100')")
+status, page = decide(p1, "approve")
+check("approving a PO that changed after the link went out is refused",
+      "changed" in page and sql("SELECT approved_at IS NULL FROM purchase_orders WHERE po_number = 'PO-9100'") == "t", page[:300])
+mark = len(chat_messages())
+approvals(at(0, 10, 30))
+msgs = new_chat(mark)
+p2, m2 = link_for(msgs, "@priya", "PO-9100"), link_for(msgs, "@mei", "PO-9100")
+check("the changed PO is asked again, with new links", bool(p2 and m2 and p2 != p1), msgs)
+check("the old round is closed", sql("SELECT string_agg(DISTINCT a.status, ',') FROM po_approvals a JOIN purchase_orders p ON p.id = a.po_id "
+                                     "WHERE p.po_number = 'PO-9100' AND a.round = 1") == "superseded")
+
+mark = len(chat_messages())
+approvals(at(0, 15))     # 4.5 working hours later
+msgs = new_chat(mark)
+p3 = link_for(msgs, "@priya reminder", "PO-9100")
+check("after 4 working hours each approver gets a reminder with a fresh link", bool(p3) and any(t.startswith("@mei reminder") for t in msgs), msgs)
+status, page = decide(p2, "approve")
+check("the link from before the reminder stops working", "no longer works" in page
+      and sql("SELECT count(*) FROM po_approvals WHERE status = 'approved' AND role <> 'auto'") == "0", page[:300])
+
+mark = len(chat_messages())
+approvals(at(1, 11))     # Tuesday: 8.5 working hours since the ask
+msgs = new_chat(mark)
+tom, dan = link_for(msgs, "@tom", "PO-9100"), link_for(msgs, "@daniel", "PO-9100")
+check("after a working day with no answer the backups get it, told who didn't answer",
+      bool(tom and dan) and any("Priya Shah hasn't answered" in t for t in msgs) and any("Mei Lin hasn't answered" in t for t in msgs), msgs)
+
+status, page = decide(tom, "approve")
+check("one approval out of two: the PO waits for finance", "approved by you" in page
+      and any("Still waiting for finance" in t for t in new_chat(mark)), page[:300])
+check("nothing goes to Zoho Books before finance approves", books_pos("PO-9100") == [])
+status, page = decide(dan, "approve", "fine, heaters are low")
+check("the second approval completes it", "PO-9100 is approved" in page, page[:300])
+check("the Mei reminder link is now answered by someone else",
+      "already answered" in decide(link_for(new_chat(0), "@mei reminder", "PO-9100"), "approve")[1])
+ok = wait_for(lambda: sql("SELECT status FROM purchase_orders WHERE po_number = 'PO-9100'") == "sent", 30)
+bp = books_pos("PO-9100")
+check("approved PO is created in Zoho Books once, with our number as the reference, and marked sent here",
+      ok and len(bp) == 1 and bp[0]["status"] == "open" and bp[0]["line_items"][0]["quantity"] == 51
+      and sql("SELECT books_po_id = %s AND expected_at IS NOT NULL FROM purchase_orders WHERE po_number = 'PO-9100'"
+              % ("'" + bp[0]["purchaseorder_id"] + "'")) == "t", bp)
+emails = http("GET", f"{MOCK}/admin/books/purchaseorders")[1]["emails"]
+check("the supplier is emailed the PO from Zoho Books, once",
+      [e["to"] for e in emails if e["purchaseorder_id"] == (bp[0]["purchaseorder_id"] if bp else None)] == [["orders@nordlund.example.com"]], emails)
+approvals(at(1, 11, 15))
+check("the next run doesn't create or email it again", len(books_pos("PO-9100")) == 1
+      and len(http("GET", f"{MOCK}/admin/books/purchaseorders")[1]["emails"]) == len(emails))
+
+t101 = link_for(new_chat(0), "@tom", "PO-9101")
+status, page = decide(t101, "reject", "wrong heater, we need the 9 kW")
+check("a rejection is recorded, the team sees the comment, and the PO stays a draft",
+      "rejected" in page and sql("SELECT status || ',' || (approved_at IS NULL) FROM purchase_orders WHERE po_number = 'PO-9101'") == "draft,true"
+      and any("wrong heater, we need the 9 kW" in t for t in new_chat(0)), page[:300])
+
+mark = len(chat_messages())
+approvals(at(3, 11))     # Thursday: 25 working hours
+msgs = new_chat(mark)
+check("after 3 working days with no answer the request expires and says how to ask again",
+      any("PO-9102" in t and "rerequest" in t for t in msgs)
+      and sql("SELECT count(*) FROM po_approvals a JOIN purchase_orders p ON p.id = a.po_id WHERE p.po_number = 'PO-9102' AND a.status = 'pending'") == "0", msgs)
+mark = len(chat_messages())
+approvals(at(3, 11, 5), rerequest="PO-9102")
+check("ops can ask again for an expired PO", bool(link_for(new_chat(mark), "@priya", "PO-9102")), new_chat(mark))
+
+make_po("PO-9103", 3, 1000, supplier=2)                           # $3,000: no approval needed
+mock_cfg(booksPoFailNext=1)
+r = approvals(at(3, 12))
+check("a PO under $5,000 is approved by rule; a Zoho Books outage is reported, not lost",
+      r.get("auto_approved") == 1 and r.get("send_failed") == 1
+      and sql("SELECT status || ',' || (approved_at IS NOT NULL) FROM purchase_orders WHERE po_number = 'PO-9103'") == "draft,true", r)
+r = approvals(at(3, 12, 15))
+check("the next run sends it, and creates the new vendor in Books", r.get("sent") == 1 and len(books_pos("PO-9103")) == 1
+      and sql("SELECT status FROM purchase_orders WHERE po_number = 'PO-9103'") == "sent", r)
+
+# ---------------------------------------------------------------------------------
+print("\n15 Delivery planning (truck runs by area, freight for the rest)")
+
+
+def plan(today="2026-12-21"):
+    return http("POST", f"{N8N}/ops/run/delivery-plan", {"today": today}, OPS_KEY, timeout=180)[1]
+
+
+def carrier():
+    return http("GET", f"{MOCK}/admin/freight")[1]
+
+
+def delivery(where):
+    return sql(f"SELECT d.id, d.status, coalesce(d.carrier_ref, ''), d.attempts FROM deliveries d JOIN orders o ON o.id = d.order_id WHERE {where}")
+
+
+r = plan()
+check("paid orders are planned on the truck or by freight", r.get("planned_truck", 0) > 0 and r.get("planned_freight", 0) > 0, r)
+check("every freight order is booked with the carrier", r.get("booked") == r.get("planned_freight") and r.get("needs_review") == 0, r)
+check("one carrier booking per freight delivery, under our reference, picked up on the planned day",
+      sql("SELECT count(*) FROM deliveries WHERE method = 'freight' AND status = 'booked'") == str(len(carrier()["bookings"]))
+      and all(sql(f"SELECT run_date::text FROM deliveries WHERE 'KIVI-D' || id = '{b['reference']}' AND carrier_ref = '{b['booking_ref']}'") == b["pickup_date"]
+              for b in carrier()["bookings"]))
+check("truck runs stay within their m3 and install slots",
+      sql("SELECT count(*) FROM v_truck_runs WHERE volume_m3 > capacity_m3 OR installs > install_slots") == "0")
+check("truck runs fall on their area's weekday and never on a public holiday",
+      sql("SELECT count(*) FROM deliveries d JOIN delivery_zones z ON z.code = d.zone_code WHERE d.method = 'truck' "
+          "AND (extract(isodow FROM d.run_date) <> z.run_weekday OR d.run_date IN (SELECT day FROM public_holidays))") == "0")
+check("orders with no postcode are reported, not guessed", len(r.get("no_postcode", [])) > 0 and "no delivery postcode" in r.get("text", ""), r)
+n_book = len(carrier()["bookings"])
+r = plan()
+check("planning again the same day changes nothing and books nothing twice",
+      r.get("planned_truck") == 0 and r.get("planned_freight") == 0 and len(carrier()["bookings"]) == n_book
+      and sql("SELECT count(*) FROM (SELECT order_id FROM deliveries WHERE status <> 'cancelled' GROUP BY 1 HAVING count(*) > 1) x") == "0", r)
+check("the status page shows the queues waiting on a person",
+      [w["label"] for w in http("GET", f"{N8N}/ops-status")[1].get("waiting", [])][-3:] ==
+      ["Paid orders with no delivery booked", "Freight bookings that need a person", "Open support tickets"])
+
+# a cancelled order gives its truck slot back, and a booked freight is cancelled with the carrier
+truck_order = sql("SELECT o.order_number FROM deliveries d JOIN orders o ON o.id = d.order_id WHERE d.method = 'truck' AND d.status = 'planned' ORDER BY d.id LIMIT 1")
+freight_order, freight_ref = sql("SELECT o.order_number, d.carrier_ref FROM deliveries d JOIN orders o ON o.id = d.order_id "
+                                 "WHERE d.method = 'freight' AND d.status = 'booked' ORDER BY d.id LIMIT 1").split("|")
+sql(f"UPDATE orders SET status = 'cancelled' WHERE order_number IN ('{truck_order}', '{freight_order}')")
+r = plan()
+check("a cancelled order frees its truck slot", r.get("freed", 0) >= 1 and delivery(f"o.order_number = '{truck_order}'").split("|")[1] == "cancelled", r)
+check("a cancelled order's freight booking is cancelled with the carrier",
+      delivery(f"o.order_number = '{freight_order}'").split("|")[1] == "cancelled"
+      and [b["status"] for b in carrier()["bookings"] if b["booking_ref"] == freight_ref] == ["cancelled"], r)
+
+# Freight failures, each on a delivery of its own (an order with no live delivery, sent to a postcode the trucks don't cover)
+def freight_job(postcode="3000"):
+    return sql("INSERT INTO deliveries (order_id, method, run_date, postcode, volume_m3, weight_kg, needs_install, status) "
+               "SELECT o.id, 'freight', DATE '2026-12-22', " + f"'{postcode}'" + ", 2.1, 180, false, 'to_book' FROM orders o "
+               "WHERE o.status <> 'cancelled' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.order_id = o.id AND d.status <> 'cancelled') "
+               "ORDER BY o.id LIMIT 1 RETURNING id").splitlines()[0]
+
+
+def bookings_for(did):
+    return [b for b in carrier()["bookings"] if b["reference"] == f"KIVI-D{did}"]
+
+
+did = freight_job()
+mock_cfg(freightExpireNext=1)
+plan()
+check("an expired quote (409) gets one new quote and is booked", len(bookings_for(did)) == 1
+      and delivery(f"d.id = {did}").split("|")[1] == "booked"
+      and "quote 2" in sql(f"SELECT history::text FROM deliveries WHERE id = {did}"))
+
+did = freight_job()
+mock_cfg(freightSaveThenTimeoutNext=1)
+plan()
+posts = [c for c in carrier()["calls"] if c["method"] == "POST" and c["path"].endswith("/bookings") and c["key"] and c["key"].startswith(f"kivi-delivery-{did}-")]
+check("a booking whose answer is lost (504 after saving) is replayed with the same key: booked once, not twice",
+      len(bookings_for(did)) == 1 and len(posts) == 2 and posts[0]["key"] == posts[1]["key"]
+      and delivery(f"d.id = {did}").split("|")[2] == bookings_for(did)[0]["booking_ref"], posts)
+
+did = freight_job()
+mock_cfg(freight429Next=1)
+plan()
+row = delivery(f"d.id = {did}").split("|")
+check("a 429 is retried later, not booked twice and not given up",
+      row[1] == "to_book" and row[3] == "1" and bookings_for(did) == []
+      and sql(f"SELECT next_attempt_at > now() + interval '25 seconds' FROM deliveries WHERE id = {did}") == "t", row)
+sql(f"UPDATE deliveries SET next_attempt_at = now() WHERE id = {did}")
+plan()
+check("the retry books it", delivery(f"d.id = {did}").split("|")[1] == "booked" and len(bookings_for(did)) == 1)
+
+did = freight_job("0872")
+mock_cfg(freightRejectPostcodes=["0872"])
+r = plan()
+order = sql(f"SELECT o.order_number FROM deliveries d JOIN orders o ON o.id = d.order_id WHERE d.id = {did}")
+check("a postcode the carrier won't take goes to a person, and dispatch is told",
+      delivery(f"d.id = {did}").split("|")[1] == "needs_review" and f"{order}: book freight by phone" in r.get("text", ""), r.get("text"))
+mock_cfg(freightRejectPostcodes=[])
+
+landed = sql("SELECT id || '|' || carrier_ref FROM deliveries WHERE method = 'freight' AND status = 'booked' ORDER BY id DESC LIMIT 1").split("|")
+sql(f"UPDATE deliveries SET status = 'to_book', carrier_ref = NULL, next_attempt_at = NULL WHERE id = {landed[0]}")
+n_book = len(carrier()["bookings"])
+plan()
+check("a booking that landed before a crash is found by our reference, not made again",
+      delivery(f"d.id = {landed[0]}").split("|")[1:3] == ["booked", landed[1]] and len(carrier()["bookings"]) == n_book)
+
 print(f"\n{passed} passed, {len(failed)} failed")
 if failed:
     print("Failed:\n  - " + "\n  - ".join(failed))

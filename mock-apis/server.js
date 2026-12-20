@@ -19,6 +19,9 @@
 // and it sends Books-style webhooks to n8n when a payment is created or deleted, for workflow
 // 13. /admin/books/* acts like someone using Books by hand (docs/books-sync.md).
 //
+// For workflows 14 and 15 it also has Zoho Books purchase orders and a made-up freight carrier
+// (quotes, bookings with Idempotency-Key, 409/429/504 on request).
+//
 // It also serves the HTML status page at / (see public/).
 // No dependencies: plain Node.js http module.
 
@@ -57,7 +60,15 @@ const config = {
   booksRetryAfterSeconds: 0,        // sent as Retry-After with those 503s (0 = no header)
   // Books webhooks (workflow 13): a payment created or deleted in Books is posted to n8n
   booksWebhooks: Boolean(process.env.BOOKS_WEBHOOK_URL),
+  booksPoFailNext: 0,               // the next N purchase-order creations get 503 (workflow 14)
+  // Freight carrier (workflow 15)
+  freightQuoteTtlSeconds: 900,      // quotes expire; booking with an old one gets 409
+  freightExpireNext: 0,             // the next N bookings get 409 quote_expired, as if the quote ran out
+  freight429Next: 0,                // the next N bookings get 429 with Retry-After
+  freightSaveThenTimeoutNext: 0,    // the next N bookings are SAVED, then the answer is a 504
+  freightRejectPostcodes: [],       // postcodes the carrier won't take (422)
 };
+const FREIGHT_KEY = process.env.FREIGHT_API_KEY || 'local-freight-key';
 
 const round2 = (n) => Math.round(n * 100) / 100;
 let idSeq = 0;
@@ -92,9 +103,11 @@ function emptyState() {
     booksEvents: [],           // webhook events Books sent (or would have sent), with the delivery result
     books: {
       taxes: [{ tax_id: '700000000000001', tax_name: 'GST', tax_percentage: 10, tax_type: 'tax' }],
-      contacts: [], items: [], invoices: [], customerpayments: [],
+      contacts: [], items: [], invoices: [], customerpayments: [], purchaseorders: [], poEmails: [],
     },
     nextInvoice: 1,
+    nextPurchaseOrder: 1,
+    freight: { quotes: [], bookings: [], idempotency: new Map(), calls: [] },
   };
 }
 
@@ -386,7 +399,10 @@ async function handle(req, res) {
     if (!booksAuth(req, res, url)) return;
     if (req.method === 'GET') {
       const email = (url.searchParams.get('email') || '').toLowerCase();
-      const list = state.books.contacts.filter((c) => !email || c.email.toLowerCase() === email);
+      const name = url.searchParams.get('contact_name');
+      const type = url.searchParams.get('contact_type');
+      const list = state.books.contacts.filter((c) => (!email || c.email.toLowerCase() === email)
+        && (!name || c.contact_name === name) && (!type || c.contact_type === type));
       return send(res, 200, booksPage(list, url, 'contacts'));
     }
     if (req.method === 'POST') {
@@ -401,6 +417,56 @@ async function handle(req, res) {
       return send(res, 201, { code: 0, message: 'The contact has been added.', contact });
     }
   }
+  // Purchase orders (workflow 14). Like invoices, Books does not stop two POs sharing a
+  // reference_number, so the workflow looks one up before creating it.
+  if (p === '/books/v3/purchaseorders') {
+    if (!booksAuth(req, res, url)) return;
+    if (req.method === 'GET') {
+      const ref = url.searchParams.get('reference_number');
+      return send(res, 200, booksPage(state.books.purchaseorders.filter((x) => !ref || x.reference_number === ref), url, 'purchaseorders'));
+    }
+    if (req.method === 'POST') {
+      if (config.booksPoFailNext > 0) { config.booksPoFailNext--; return send(res, 503, { code: 503, message: 'Service temporarily unavailable' }); }
+      const vendor = state.books.contacts.find((c) => c.contact_id === body.vendor_id && c.contact_type === 'vendor');
+      if (!vendor) return send(res, 400, { code: 4, message: 'Invalid value passed for vendor_id' });
+      const lines = body.line_items || [];
+      if (!lines.length) return send(res, 400, { code: 4, message: 'line_items is required' });
+      let sub = 0;
+      const items = [];
+      for (const l of lines) {
+        const item = state.books.items.find((i) => i.item_id === l.item_id);
+        if (!item) return send(res, 400, { code: 1002, message: `Item does not exist: ${l.item_id}` });
+        const amount = round2(Number(l.rate) * Number(l.quantity));
+        sub = round2(sub + amount);
+        items.push({ line_item_id: newId('4644900007'), item_id: item.item_id, name: item.name, sku: item.sku,
+                     rate: Number(l.rate), quantity: Number(l.quantity), item_total: amount });
+      }
+      const n = state.nextPurchaseOrder++;
+      const po = { purchaseorder_id: newId('46449000060'), purchaseorder_number: `PO-${String(n).padStart(5, '0')}`,
+                   reference_number: body.reference_number || '', vendor_id: vendor.contact_id, vendor_name: vendor.contact_name,
+                   date: body.date, delivery_date: body.delivery_date, line_items: items, sub_total: sub, total: sub, status: 'draft' };
+      state.books.purchaseorders.push(po);
+      return send(res, 201, { code: 0, message: 'Purchase Order has been created.', purchaseorder: po });
+    }
+  }
+  const mpo = p.match(/^\/books\/v3\/purchaseorders\/(\d+)(\/status\/open|\/email)?$/);
+  if (mpo) {
+    if (!booksAuth(req, res, url)) return;
+    const po = state.books.purchaseorders.find((x) => x.purchaseorder_id === mpo[1]);
+    if (!po) return send(res, 404, { code: 1002, message: 'Purchase order does not exist.' });
+    if (req.method === 'GET' && !mpo[2]) return send(res, 200, { code: 0, message: 'success', purchaseorder: po });
+    if (req.method === 'POST' && mpo[2] === '/status/open') {
+      if (po.status === 'draft') po.status = 'open';
+      return send(res, 200, { code: 0, message: 'Purchase order status has been changed to Open.' });
+    }
+    if (req.method === 'POST' && mpo[2] === '/email') {
+      if (!Array.isArray(body.to_mail_ids) || !body.to_mail_ids.length) return send(res, 400, { code: 4, message: 'to_mail_ids is required' });
+      state.books.poEmails.push({ purchaseorder_id: po.purchaseorder_id, to: body.to_mail_ids, subject: body.subject, body: body.body });
+      if (po.status === 'draft') po.status = 'open';
+      return send(res, 200, { code: 0, message: 'Your purchase order has been sent.' });
+    }
+  }
+
   // one invoice, and marking it sent (Books won't take a payment against a draft invoice)
   let mb = p.match(/^\/books\/v3\/invoices\/(\d+)(\/status\/sent)?$/);
   if (mb) {
@@ -623,31 +689,108 @@ async function handle(req, res) {
   }
   if (p === '/admin/books/events' && req.method === 'GET') return send(res, 200, state.booksEvents);
 
+  // --- Freight carrier (mock, workflow 15) ---
+  // A made-up carrier API in the usual shape: quotes that expire, bookings that need an
+  // Idempotency-Key, 409 for a stale quote, 429 with Retry-After, and lookup by our reference.
+  if (p.startsWith('/freight/v1/')) {
+    if ((req.headers.authorization || '') !== `Bearer ${FREIGHT_KEY}`) return send(res, 401, { error: 'unauthorized' });
+    state.freight.calls.push({ at: new Date().toISOString(), method: req.method, path: p, key: req.headers['idempotency-key'] || null });
+    const priceFor = (b) => round2(95 + 160 * Number(b.volume_m3 || 0) + 0.35 * Number(b.weight_kg || 0)
+      + ({ 2: 0, 3: 140, 4: 220, 5: 260, 6: 420, 7: 300 }[String(b.to_postcode || '')[0]] || 0));
+    if (p === '/freight/v1/quotes' && req.method === 'POST') {
+      if (!/^\d{4}$/.test(String(body.to_postcode || '')) || !(Number(body.volume_m3) > 0)) {
+        return send(res, 422, { error: 'invalid_request', message: 'to_postcode (4 digits) and volume_m3 > 0 are required' });
+      }
+      if (config.freightRejectPostcodes.includes(String(body.to_postcode))) {
+        return send(res, 422, { error: 'no_service', message: `We don't deliver to ${body.to_postcode}` });
+      }
+      const q = { quote_id: 'Q-' + crypto.randomBytes(5).toString('hex'), from_postcode: body.from_postcode, to_postcode: String(body.to_postcode),
+                  volume_m3: Number(body.volume_m3), weight_kg: Number(body.weight_kg || 0), price: priceFor(body), currency: 'AUD',
+                  expires_at: new Date(Date.now() + config.freightQuoteTtlSeconds * 1000).toISOString() };
+      state.freight.quotes.push(q);
+      return send(res, 201, q);
+    }
+    if (p === '/freight/v1/bookings' && req.method === 'GET') {
+      const ref = url.searchParams.get('reference');
+      return send(res, 200, { bookings: state.freight.bookings.filter((b) => !ref || b.reference === ref) });
+    }
+    if (p === '/freight/v1/bookings' && req.method === 'POST') {
+      const key = req.headers['idempotency-key'];
+      if (!key) return send(res, 400, { error: 'idempotency_key_required', message: 'Send an Idempotency-Key header' });
+      const fingerprint = JSON.stringify([body.quote_id, body.reference, body.pickup_date]);
+      const seen = state.freight.idempotency.get(key);
+      if (seen) {
+        if (seen.fingerprint !== fingerprint) return send(res, 422, { error: 'idempotency_key_reused', message: 'This key was used for a different booking' });
+        return send(res, seen.status, seen.body, { 'Idempotent-Replayed': 'true' });
+      }
+      if (config.freight429Next > 0) { config.freight429Next--; return send(res, 429, { error: 'rate_limited' }, { 'Retry-After': '30' }); }
+      const q = state.freight.quotes.find((x) => x.quote_id === body.quote_id);
+      if (!q) return send(res, 404, { error: 'unknown_quote' });
+      if (config.freightExpireNext > 0 || Date.parse(q.expires_at) < Date.now()) {
+        if (config.freightExpireNext > 0) config.freightExpireNext--;
+        return send(res, 409, { error: 'quote_expired', message: 'Ask for a new quote' });
+      }
+      const booking = { booking_ref: 'FX-' + String(100000 + state.freight.bookings.length + 1), reference: body.reference,
+                        quote_id: q.quote_id, to_postcode: q.to_postcode, price: q.price, pickup_date: body.pickup_date,
+                        status: 'booked', created_at: new Date().toISOString() };
+      state.freight.bookings.push(booking);
+      state.freight.idempotency.set(key, { fingerprint, status: 201, body: booking });
+      if (config.freightSaveThenTimeoutNext > 0) {
+        config.freightSaveThenTimeoutNext--;
+        return send(res, 504, { error: 'gateway_timeout' });   // saved, but the caller never hears it
+      }
+      return send(res, 201, booking);
+    }
+    const mfb = p.match(/^\/freight\/v1\/bookings\/(FX-\d+)$/);
+    if (mfb && req.method === 'DELETE') {
+      const b = state.freight.bookings.find((x) => x.booking_ref === mfb[1]);
+      if (!b) return send(res, 404, { error: 'unknown_booking' });
+      b.status = 'cancelled';
+      return send(res, 200, b);
+    }
+    return send(res, 404, { error: 'not_found' });
+  }
+  if (p === '/admin/freight' && req.method === 'GET') {
+    return send(res, 200, { quotes: state.freight.quotes.length, bookings: state.freight.bookings, calls: state.freight.calls });
+  }
+  if (p === '/admin/books/purchaseorders' && req.method === 'GET') {
+    return send(res, 200, { purchaseorders: state.books.purchaseorders, emails: state.books.poEmails,
+                            vendors: state.books.contacts.filter((c) => c.contact_type === 'vendor') });
+  }
+
   // --- test helpers ---
   if (p === '/admin/config' && req.method === 'POST') { Object.assign(config, body); return send(res, 200, config); }
   if (p === '/admin/reset' && req.method === 'POST') {
     resetState();
     Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false, llmOverloaded: 0, booksPaymentOutage: false,
                             booksPaymentFailNext: 0, booksPaymentSaveThenTimeout: 0, booksRetryAfterSeconds: 0,
+                            booksPoFailNext: 0, freightQuoteTtlSeconds: 900, freightExpireNext: 0, freight429Next: 0,
+                            freightSaveThenTimeoutNext: 0, freightRejectPostcodes: [],
                             booksWebhooks: Boolean(process.env.BOOKS_WEBHOOK_URL) });
     return send(res, 200, { ok: true });
   }
   // Empty CRM and Books, to test scripts/zoho_bootstrap.py from scratch
   if (p === '/admin/empty-zoho' && req.method === 'POST') {
     const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat, llmCalls: state.llmCalls, gcpTokens: state.gcpTokens,
-                   booksEvents: state.booksEvents };
+                   booksEvents: state.booksEvents, freight: state.freight };
     state = { ...emptyState(), ...keep };
     return send(res, 200, { ok: true });
   }
   if (p === '/admin/zoho' && req.method === 'GET') {
     return send(res, 200, { crm: Object.fromEntries(Object.entries(state.crm).map(([k, v]) => [k, v.length])),
-                            books: { contacts: state.books.contacts.length, items: state.books.items.length, invoices: state.books.invoices.length, customerpayments: state.books.customerpayments.length } });
+                            books: { contacts: state.books.contacts.length, items: state.books.items.length, invoices: state.books.invoices.length,
+                                     customerpayments: state.books.customerpayments.length, purchaseorders: state.books.purchaseorders.length } });
   }
   if (p === '/admin/requests' && req.method === 'GET') return send(res, 200, state.requests);
   if (p === '/admin/expire-tokens' && req.method === 'POST') { state.tokens.clear(); return send(res, 200, { ok: true }); }
 
   // --- status page ---
   if (p === '/' || p === '/index.html') return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8'));
+  const font = p.match(/^\/fonts\/(plex-sans-(?:400|500|600)\.woff2)$/);
+  if (font) {
+    res.writeHead(200, { 'Content-Type': 'font/woff2', 'Cache-Control': 'public, max-age=86400' });
+    return res.end(fs.readFileSync(path.join(__dirname, 'public', 'fonts', font[1])));
+  }
   if (p === '/config.js') {
     res.writeHead(200, { 'Content-Type': 'application/javascript' });
     return res.end(`window.KIVI_STATUS_URL = ${JSON.stringify(process.env.N8N_STATUS_URL || 'http://localhost:5678/webhook/ops-status')};`);

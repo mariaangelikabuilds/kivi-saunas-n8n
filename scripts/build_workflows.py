@@ -322,7 +322,8 @@ v = code(w, "Validate and normalise", """
       order: {
         order_id: orderId,
         created_at: body.created_at || new Date().toISOString(),
-        customer: { email, name: String(c.name || '').trim(), phone: c.phone || null, state: c.state || null },
+        customer: { email, name: String(c.name || '').trim(), phone: c.phone || null, state: c.state || null,
+                    postcode: /^\\d{4}$/.test(String(c.postcode || '').trim()) ? String(c.postcode).trim() : null },
         lines: lines.map((l) => ({ sku: String(l.sku).trim().toUpperCase(), qty: l.qty, unit_price: Number(l.unit_price) })),
         subtotal: subtotal / 100, gst: gst / 100, total: (subtotal + gst) / 100,
       },
@@ -974,7 +975,29 @@ q = sql(w, "Build status", """
           WHERE level IN ('warn', 'error') ORDER BY created_at DESC LIMIT 8) y),
       'workflows', (SELECT coalesce(json_agg(z ORDER BY z.workflow), '[]') FROM (
           SELECT DISTINCT ON (workflow) workflow, created_at AS last_activity, level, message
-          FROM integration_log ORDER BY workflow, created_at DESC) z)
+          FROM integration_log WHERE workflow ~ '^[0-9]{2} '
+          ORDER BY workflow, created_at DESC) z),
+      'waiting', (SELECT coalesce(json_agg(q ORDER BY q.ord), '[]') FROM (VALUES
+          (1, 'Purchase orders waiting for approval', 'Approvers answer in chat. Reminders go out on their own.',
+              (SELECT count(DISTINCT po_id) FROM po_approvals WHERE status = 'pending')),
+          (2, 'Payments Books gave up on', 'Fix the cause, then requeue them from workflow 12.',
+              (SELECT count(*) FROM retry_queue WHERE status = 'dead')),
+          (3, 'Payments queued for Books', 'Nothing to do. Workflow 12 retries them.',
+              (SELECT count(*) FROM retry_queue WHERE status IN ('pending', 'running'))),
+          (4, 'Bank lines to match by hand', 'Pick the right invoice in bank_matches.',
+              (SELECT count(*) FROM bank_transactions WHERE status = 'needs_review')),
+          (5, 'AI enquiries to check', 'Read the reasons, then quote by hand.',
+              (SELECT count(*) FROM enquiries WHERE status = 'needs_review')),
+          (6, 'Draft quotes to send', 'Check the price and send from Zoho.',
+              (SELECT count(*) FROM quotes WHERE status = 'draft')),
+          (7, 'Paid orders with no delivery booked', 'Workflow 15 plans them each weekday.',
+              (SELECT count(*) FROM orders o WHERE o.status = 'paid'
+                 AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.order_id = o.id AND d.status <> 'cancelled'))),
+          (8, 'Freight bookings that need a person', 'Book these with the carrier by phone.',
+              (SELECT count(*) FROM deliveries WHERE status = 'needs_review')),
+          (9, 'Open support tickets', 'Answer them in the support inbox.',
+              (SELECT count(*) FROM support_tickets WHERE status = 'open'))
+        ) AS q(ord, label, next_step, n))
     ) AS status
 """, [220, 0])
 r = respond(w, "Send status", "$json.status", [440, 0])
@@ -2314,6 +2337,391 @@ w.link(needs, post, 0)
 w.link(needs, lg, 1)
 w.link(post, lg)
 w.link(lg, reply)
+workflows.append(w)
+
+
+def respond_html(wf, name, html_expr, pos, code_expr="200"):
+    return wf.add(name, "n8n-nodes-base.respondToWebhook", 1.1, {
+        "respondWith": "text", "responseBody": "={{ " + html_expr + " }}",
+        "options": {"responseCode": "={{ " + code_expr + " }}",
+                    "responseHeaders": {"entries": [{"name": "Content-Type", "value": "text/html; charset=utf-8"},
+                                                    {"name": "Cache-Control", "value": "no-store"},
+                                                    {"name": "Referrer-Policy", "value": "no-referrer"}]}}}, pos)
+
+
+# Small page shell for the approval links: same tokens as the status page (mock-apis/public).
+PAGE_JS = r"""
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const page = (title, body) => `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>${esc(title)} · Kivi Saunas</title><style>
+:root{--paper:#EBEBE8;--panel:#F5F5F3;--ink:#141414;--mute:#5C5C58;--hair:#C9C9C4;--signal:#C8211A}
+@media (prefers-color-scheme:dark){:root{--paper:#121212;--panel:#1B1B1B;--ink:#ECECE8;--mute:#9A9A95;--hair:#2E2E2C;--signal:#FF5A4E}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 "IBM Plex Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:640px;margin:0 auto;padding:24px 16px 48px}
+.brand{font-weight:600;border-bottom:2px solid var(--ink);padding-bottom:8px;margin-bottom:24px}.brand span{font-weight:400;color:var(--mute)}
+h1{font-size:22px;font-weight:600;margin:0 0 4px}p{margin:8px 0}.mute{color:var(--mute)}.bad{color:var(--signal)}
+table{width:100%;border-collapse:collapse;margin:16px 0;background:var(--panel)}td,th{text-align:left;padding:10px 8px;border-bottom:1px solid var(--hair)}
+th{font-weight:500;color:var(--mute);font-size:13px}.n{text-align:right}tfoot td{border-top:2px solid var(--ink);border-bottom:0;font-weight:600}
+label{display:block;font-size:13px;color:var(--mute);margin:16px 0 4px}textarea{width:100%;min-height:72px;font:inherit;color:inherit;background:var(--panel);border:1px solid var(--hair);border-radius:0;padding:8px}
+.row{display:flex;gap:8px;margin-top:16px;flex-wrap:wrap}button{min-height:44px;padding:0 20px;font:inherit;font-weight:600;border:2px solid var(--ink);border-radius:0;cursor:pointer;background:var(--ink);color:var(--paper)}
+button.ghost{background:transparent;color:var(--ink)}:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+</style></head><body><main><div class="brand">Kivi Saunas <span>/ Purchase order approval</span></div>${body}</main></body></html>`;
+"""
+
+SEND_POS_JS = r"""
+    // Puts each approved PO into Zoho Books and emails it to the supplier. Safe to run again:
+    // it looks the PO up by our reference first, and only emails a PO that is still a draft.
+    const helpers = this.helpers;
+    const token = $('%(token)s').first().json.access_token;
+    const org = $env.ZOHO_BOOKS_ORG_ID;
+    const base = `${$env.ZOHO_API_URL}/books/v3`;
+    async function books(method, path, { qs = {}, body } = {}) {
+      let res;
+      try {
+        res = await helpers.httpRequest({ method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,
+          headers: { Authorization: `Zoho-oauthtoken ${token}` }, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000 });
+      } catch (e) { throw new Error(`Zoho Books ${method} ${path}: no answer (${e.message})`); }
+      if (res.statusCode >= 200 && res.statusCode < 300 && res.body && res.body.code === 0) return res.body;
+      throw new Error(`Zoho Books ${method} ${path}: HTTP ${res.statusCode} ${(res.body && res.body.message) || ''}`.trim());
+    }
+    const pos = $('%(list)s').all().map((i) => i.json).filter((x) => x.po_number);
+    const results = [];
+    if (!pos.length) return [{ json: { results } }];
+    const items = {};
+    for (let page = 1; ; page++) {
+      const r = await books('GET', '/items', { qs: { page, per_page: 200 } });
+      for (const it of r.items || []) if (it.sku) items[it.sku] = it.item_id;
+      if (!r.page_context || !r.page_context.has_more_page) break;
+    }
+    const day = (offset) => new Date(Date.now() + offset * 86400000).toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });
+    for (const po of pos) {
+      try {
+        const missing = po.lines.filter((l) => !items[l.sku]).map((l) => l.sku);
+        if (missing.length) throw new Error(`not set up as items in Zoho Books: ${missing.join(', ')}`);
+        let vendor = ((await books('GET', '/contacts', { qs: { contact_name: po.supplier, contact_type: 'vendor' } })).contacts || [])[0];
+        if (!vendor) {
+          vendor = (await books('POST', '/contacts', { body: { contact_name: po.supplier, contact_type: 'vendor',
+            contact_persons: [{ email: po.supplier_email, is_primary_contact: true }] } })).contact;
+        }
+        let existing = ((await books('GET', '/purchaseorders', { qs: { reference_number: po.po_number } })).purchaseorders || [])
+          .find((x) => x.reference_number === po.po_number);
+        const made = existing || (await books('POST', '/purchaseorders', { body: {
+          vendor_id: vendor.contact_id, reference_number: po.po_number, date: day(0), delivery_date: day(po.lead_time_days),
+          line_items: po.lines.map((l) => ({ item_id: items[l.sku], rate: Number(l.unit_cost), quantity: l.qty })),
+          notes: 'Approved in Kivi Saunas ops. Please confirm the dispatch date.' } })).purchaseorder;
+        if (!existing || existing.status === 'draft') {
+          await books('POST', `/purchaseorders/${made.purchaseorder_id}/email`, { body: {
+            to_mail_ids: [po.supplier_email], subject: `Purchase order ${po.po_number} from Kivi Saunas`,
+            body: `Hello,\n\nPlease find purchase order ${po.po_number} attached. Kindly confirm the dispatch date.\n\nKivi Saunas purchasing` } });
+        }
+        results.push({ po_number: po.po_number, ok: true, books_po_id: made.purchaseorder_id,
+                       books_po_number: made.purchaseorder_number, already_in_books: !!existing, supplier: po.supplier, total: po.po_total });
+      } catch (e) {
+        results.push({ po_number: po.po_number, ok: false, error: e.message, supplier: po.supplier });
+      }
+    }
+    return [{ json: { results } }];
+"""
+
+
+def send_approved_pos(w, suffix, x, y):
+    """Nodes that put approved POs into Zoho Books. Used after a decision and on the schedule."""
+    lst = sql(w, f"Approved POs to send{suffix}", "SELECT * FROM v_pos_to_send ORDER BY id", [x, y],
+              executeOnce=True, alwaysOutputData=True)
+    anyp = iff(w, f"Any to send?{suffix}", "!!$json.po_number", [x + 220, y])
+    tok = get_token(w, f"Get Zoho token{suffix}", [x + 440, y - 100])
+    push = code(w, f"Create them in Zoho Books{suffix}", SEND_POS_JS % {"token": f"Get Zoho token{suffix}",
+                                                                          "list": f"Approved POs to send{suffix}"}, [x + 660, y - 100])
+    rec = sql(w, f"Mark them sent{suffix}", "SELECT * FROM kivi_record_po_sent($1::jsonb)", [x + 880, y - 100],
+              "[JSON.stringify($json.results)]")
+    w.chain(lst, anyp)
+    w.link(anyp, tok, 0)
+    w.chain(tok, push, rec)
+    return anyp, rec
+
+
+CHAT_JS = r"""
+    async function post(text) {
+      try {
+        await this_.helpers.httpRequest({ method: 'POST', url: $env.CHAT_WEBHOOK_URL, body: { text }, json: true, timeout: 10000 });
+        return true;
+      } catch (e) { return false; }
+    }
+"""
+
+# =====================================================================================
+# 14 PO approvals
+# =====================================================================================
+w = WF("kivi14poapproval", "14 PO approvals", """
+## 14 PO approvals  (every 15 minutes, POST /webhook/ops/run/po-approvals, and the approval links)
+Draft purchase orders (from workflow 04 or by hand) need a yes before they go to a supplier.
+
+**Rule** (ex GST): under $5,000 goes straight through; up to $20,000 the ops manager;
+above that the ops manager **and** finance. Nobody approves a PO they created: the backup
+is asked instead.
+
+1. **Ask**: each approver gets a chat message with a one-time link. Only a hash of the link
+   is stored. Opening it (GET) shows the PO and changes nothing, so a chat link preview
+   can't approve. Approve / Reject is a POST.
+2. **Check at decision time**, in one locked transaction: the link is still open, the PO
+   still has the lines the approver was shown (a fingerprint of supplier + lines), the round
+   hasn't expired, and the approver didn't create it.
+3. **Chase**, in working hours (9 to 5 Sydney, weekdays, public holidays skipped): a
+   reminder with a fresh link after 4 hours, the backup approver after 8, and the round
+   expires after 24 (three working days). Ops can ask again with `{"rerequest": "PO-3003"}`.
+4. **Send**: once every approval is in, the PO goes into Zoho Books (vendor found or created,
+   our PO number as the reference so a re-run finds it instead of making a second one),
+   is emailed to the supplier, and is marked sent here with its expected date.
+""")
+sch = schedule(w, "Every 15 minutes", {"field": "minutes", "minutesInterval": 15}, [0, -100])
+rn = run_now(w, [0, 100], "po-approvals")
+st = code(w, "Settings", """
+    // Run by hand: {"now": "2026-12-22T09:30:00+11:00"} to test the timers, {"rerequest": "PO-3003"}
+    const b = $json.body || {};
+    return [{ json: { now: b.now || new Date().toISOString(), rerequest: b.rerequest || null } }];
+""", [220, 0])
+tim = sql(w, "Time out, remind, hand to backup", "SELECT * FROM kivi_po_approval_timers($1::timestamptz)", [440, 0],
+          "[$json.now]", executeOnce=True, alwaysOutputData=True)
+ask = sql(w, "Ask for approvals", "SELECT * FROM kivi_po_request_approvals($1::timestamptz, $2)", [660, 0],
+          "[$('Settings').first().json.now, $('Settings').first().json.rerequest]", executeOnce=True, alwaysOutputData=True)
+msgs = code(w, "Message the approvers", r"""
+    const this_ = this;
+""" + CHAT_JS + r"""
+    const money = (n) => '$' + Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const link = (t) => `${$env.APPROVAL_BASE_URL}/po-approval?t=${t}`;
+    const roleName = { ops_manager: 'ops manager', finance: 'finance' };
+    const rows = [...$('Time out, remind, hand to backup').all(), ...$('Ask for approvals').all()].map((i) => i.json).filter((r) => r.kind);
+    const counts = { request: 0, reminder: 0, escalated: 0, no_backup: 0, expired: 0, auto_approved: 0 };
+    let failed = 0;
+    for (const r of rows) {
+      counts[r.kind]++;
+      const what = `${r.po_number} for ${r.supplier}, ${money(r.po_total)} ex GST`;
+      const text = {
+        request: `${r.chat_handle} please approve ${what} (${r.lines}) as ${roleName[r.role]}: ${link(r.token)}`,
+        reminder: `${r.chat_handle} reminder: ${what} is still waiting for you. New link (the old one no longer works): ${link(r.token)}`,
+        escalated: `${r.chat_handle} ${r.lines} hasn't answered on ${what} in a working day. Can you approve it as ${roleName[r.role]}? ${link(r.token)}`,
+        no_backup: `${r.chat_handle} hasn't answered on ${what} and there is no backup ${roleName[r.role]}. It expires after 3 working days.`,
+        expired: `${what} got no answer in 3 working days, so it was not sent. Ask again with {"rerequest": "${r.po_number}"} on /webhook/ops/run/po-approvals, or change it.`,
+        auto_approved: `${what} (${r.lines}) is under $5,000, so it goes to the supplier without approval.`,
+      }[r.kind];
+      if (!(await post(text))) failed++;
+    }
+    return [{ json: { ...counts, chat_failed: failed } }];
+""", [880, 0])
+any_, rec = send_approved_pos(w, "", 1100, 0)
+summ = code(w, "Write the summary", """
+    const m = $('Message the approvers').first().json;
+    const sent = $('Mark them sent').isExecuted ? $('Create them in Zoho Books').first().json.results : [];
+    const ok = sent.filter((r) => r.ok), bad = sent.filter((r) => !r.ok);
+    const text = `PO approvals: asked ${m.request}, reminded ${m.reminder}, handed to a backup ${m.escalated}, ` +
+                 `expired ${m.expired}, under the limit ${m.auto_approved}; sent to suppliers ${ok.length}` +
+                 (bad.length ? `, failed ${bad.length}: ` + bad.map((r) => `${r.po_number} (${r.error})`).join('; ') : '') + '.';
+    return [{ json: { ...m, sent: ok.length, send_failed: bad.length, sent_pos: sent, text } }];
+""", [2200, 100])
+lg = log(w, "Log the run", "po_approvals", "$('Write the summary').first().json.send_failed || $('Write the summary').first().json.chat_failed ? 'warn' : 'info'",
+         "$('Write the summary').first().json.text", "null", "$('Write the summary').first().json", [2420, 100])
+res = code(w, "Result", "return [{ json: $('Write the summary').first().json }];", [2640, 100])
+w.link(sch, st)
+w.link(rn, st)
+w.chain(st, tim, ask, msgs, "Approved POs to send")
+w.link(any_, summ, 1)
+w.link(rec, summ)
+w.chain(summ, lg, res)
+
+# --- the link: GET shows the PO, POST records the decision ---
+g = webhook(w, "Open approval link", "po-approval", [0, 500], method="GET",
+            hook_id="5d0c2f4e-14aa-4b7e-9c11-000000000014")
+view = sql(w, "Look up the link", "SELECT kivi_po_approval_view($1) AS v", [220, 500], "[String($json.query.t || '')]")
+show = code(w, "Build the page", PAGE_JS + r"""
+    const v = $json.v;
+    const t = String($('Open approval link').first().json.query.t || '');
+    let html, status = 200;
+    if (!v.found) {
+      status = 404;
+      html = page('Link not found', `<h1>This link doesn't work</h1><p>It may have been replaced by a reminder. Use the newest link in chat.</p>`);
+    } else if (v.status !== 'pending' || !v.current) {
+      html = page(v.po_number, `<h1>${esc(v.po_number)} is no longer waiting for you</h1>
+        <p class="mute">${v.current ? `This request is ${esc(v.status)}.` : 'The PO changed after you were asked. You will get a new link.'}</p>`);
+    } else {
+      const rows = v.lines.map((l) => `<tr><td>${esc(l.name)}<br><span class="mute">${esc(l.sku)}</span></td><td class="n">${l.qty}</td><td class="n">${money(l.unit_cost)}</td><td class="n">${money(l.qty * l.unit_cost)}</td></tr>`).join('');
+      html = page(v.po_number, `<h1>${esc(v.po_number)} · ${esc(v.supplier)}</h1>
+        <p class="mute">${esc(v.approver)}, approving as ${v.role === 'finance' ? 'finance' : 'ops manager'}. Created by ${esc(v.created_by)}.</p>
+        <table><thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Unit</th><th class="n">Line</th></tr></thead>
+        <tbody>${rows}</tbody><tfoot><tr><td colspan="3">Total ex GST</td><td class="n">${money(v.po_total)}</td></tr></tfoot></table>
+        <form method="post"><input type="hidden" name="t" value="${esc(t)}">
+        <label for="c">Comment (optional; the team sees it in chat)</label><textarea id="c" name="comment" maxlength="500"></textarea>
+        <div class="row"><button name="decision" value="approve">Approve ${esc(v.po_number)}</button>
+        <button class="ghost" name="decision" value="reject">Reject</button></div></form>`);
+    }
+    return [{ json: { html, status } }];
+""", [440, 500])
+sh = respond_html(w, "Show the page", "$json.html", [660, 500], "$json.status")
+w.chain(g, view, show, sh)
+
+pst = webhook(w, "Approve or reject", "po-approval", [0, 800], method="POST",
+              hook_id="5d0c2f4e-14aa-4b7e-9c11-000000000015")
+dec = sql(w, "Record the decision", "SELECT kivi_po_decide($1, $2, $3) AS d", [220, 800],
+          "[String($json.body.t || ''), String($json.body.decision || ''), ($json.body.comment || '').slice(0, 500) || null]")
+tell = code(w, "Tell the team", PAGE_JS + r"""
+    const this_ = this;
+""" + CHAT_JS + r"""
+    const d = $json.d;
+    const say = {
+      fully_approved: [`${d.po_number} is approved`, `${d.by} approved ${d.po_number}. It goes to Zoho Books and the supplier now.`],
+      approved_waiting: [`Thanks, ${d.po_number} is approved by you`, `${d.by} approved ${d.po_number}. Still waiting for ${(d.waiting_for || []).join(' and ').replace('ops_manager', 'the ops manager')}.`],
+      rejected: [`${d.po_number} is rejected`, `${d.by} rejected ${d.po_number}${d.comment ? ': "' + d.comment + '"' : ''}. It stays a draft: change it and it will be asked again.`],
+      po_changed: [`${d.po_number} changed`, null],
+      expired: [`${d.po_number} expired`, null],
+      not_allowed: [`You can't approve ${d.po_number}`, null],
+    }[d.result] || (String(d.result).startsWith('already_') ? [`${d.po_number} was already answered`, null] : ['This link no longer works', null]);
+    if (say[1]) await post(say[1]);
+    const detail = {
+      fully_approved: 'It will be in Zoho Books and emailed to the supplier in a moment.',
+      approved_waiting: 'The PO is sent once the other approval is in.',
+      rejected: 'The team has been told in chat.',
+      po_changed: 'Someone changed the PO after you were asked. You will get a new link for the new version.',
+      expired: 'No answer came in 3 working days, so it timed out. Ops can ask again.',
+      not_allowed: 'You created this PO, so someone else has to approve it.',
+    }[d.result] || 'It was already answered, or replaced by a newer link.';
+    return [{ json: { ...d, html: page(say[0], `<h1>${esc(say[0])}</h1><p class="mute">${esc(detail)}</p>`) } }];
+""", [440, 800])
+ans = respond_html(w, "Show the result", "$json.html", [660, 800])
+lg2 = log(w, "Log the decision", "po_decision", "['fully_approved', 'approved_waiting', 'rejected'].includes($('Tell the team').first().json.result) ? 'info' : 'warn'",
+          "'PO decision: ' + $('Tell the team').first().json.result + ' ' + ($('Tell the team').first().json.po_number || '')",
+          "$('Tell the team').first().json.po_number || null", "$('Record the decision').first().json.d", [880, 800])
+full = iff(w, "Fully approved?", "$('Tell the team').first().json.result === 'fully_approved'", [1100, 800])
+w.chain(pst, dec, tell, ans, lg2, full)
+any2, rec2 = send_approved_pos(w, " (after a decision)", 1320, 800)
+w.link(full, "Approved POs to send (after a decision)", 0)
+workflows.append(w)
+
+
+# =====================================================================================
+# 15 Delivery planning
+# =====================================================================================
+w = WF("kivi15deliveries", "15 Delivery planning", """
+## 15 Delivery planning  (6:00 on weekdays, or POST /webhook/ops/run/delivery-plan)
+Paid orders leave the Nowra warehouse on our own truck (set runs by area and weekday) or
+with a freight carrier.
+
+1. **Plan** in SQL (`kivi_plan_deliveries`), oldest order first:
+   - cancelled orders give their truck slot back; a booked freight is marked for cancelling
+   - stock: each order takes Nowra stock in turn; if it's short, the earliest sent PO sets
+     the date (expected + 2 days); no stock and no PO: not planned, reported
+   - truck: the first run for its postcode's zone, within 14 days, that still has room
+     (m3) and an install slot if our crew assembles it; otherwise freight
+   - re-running is safe: one live delivery per order (unique index), one planner at a time
+2. **Freight**: quote, then book with an `Idempotency-Key`. Before booking, it asks the
+   carrier for a booking with our reference (an earlier try may have landed). An expired
+   quote (409) gets one new quote; a timeout is replayed once with the same key, which the
+   carrier answers with the booking it already made; 429 waits for Retry-After; after 5
+   failed tries a person books it by phone.
+3. Tells dispatch the week ahead (each run: orders, m3 used, installs) and what needs a person.
+""")
+sch = schedule(w, "Weekdays at 6:00", {"field": "cronExpression", "expression": "0 6 * * 1-5"}, [0, -100])
+rn = run_now(w, [0, 100], "delivery-plan")
+st = code(w, "Settings", """
+    // Run by hand: {"today": "2026-12-21"} to plan as of another day
+    const b = $json.body || {};
+    const today = b.today || new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });
+    return [{ json: { today } }];
+""", [220, 0])
+plan = sql(w, "Plan deliveries", "SELECT kivi_plan_deliveries($1::date) AS plan", [440, 0], "[$json.today]")
+claim = sql(w, "Freight to book or cancel", "SELECT id, order_number, status, postcode, volume_m3, weight_kg, needs_install, run_date::text AS run_date, carrier_ref, attempts FROM kivi_claim_freight(20)", [660, 0], executeOnce=True, alwaysOutputData=True)
+book = code(w, "Book and cancel freight", r"""
+    const helpers = this.helpers;
+    const base = $env.FREIGHT_API_URL;
+    async function call(method, path, { qs, body, headers = {} } = {}) {
+      try {
+        const res = await helpers.httpRequest({ method, url: `${base}${path}`, qs, body, json: true, timeout: 15000,
+          headers: { Authorization: `Bearer ${$env.FREIGHT_API_KEY}`, ...headers }, returnFullResponse: true, ignoreHttpStatusErrors: true });
+        return { status: res.statusCode, body: res.body, retryAfter: Number((res.headers || {})['retry-after']) || null,
+                 replayed: (res.headers || {})['idempotent-replayed'] === 'true' };
+      } catch (e) { return { status: null, body: null, error: e.message }; }
+    }
+    const said = (r) => r.status === null ? `no answer (${r.error})` : `HTTP ${r.status} ${(r.body && (r.body.message || r.body.error)) || ''}`.trim();
+    const transient = (r) => r.status === null || r.status === 429 || r.status >= 500;
+    const jobs = $('Freight to book or cancel').all().map((i) => i.json).filter((j) => j.id);
+    const results = [];
+    for (const d of jobs) {
+      const steps = [];
+      const out = (o) => results.push({ id: d.id, order_number: d.order_number, steps, ...o });
+      if (d.status === 'cancel_requested') {
+        const r = await call('DELETE', `/bookings/${d.carrier_ref}`);
+        steps.push(`cancel: ${said(r)}`);
+        if (r.status === 200 || r.status === 404) out({ outcome: 'cancelled' });
+        else out({ outcome: transient(r) ? 'retry' : 'review', error: said(r), retry_after: r.retryAfter });
+        continue;
+      }
+      const reference = `KIVI-D${d.id}`;
+      // 1. did an earlier try land? (a timeout can come after the carrier saved the booking)
+      const look = await call('GET', '/bookings', { qs: { reference } });
+      if (look.status !== 200) { out({ outcome: 'retry', error: `lookup: ${said(look)}`, retry_after: look.retryAfter }); continue; }
+      const found = (look.body.bookings || []).find((b) => b.reference === reference && b.status === 'booked');
+      if (found) { steps.push('found an earlier booking'); out({ outcome: 'booked', carrier_ref: found.booking_ref, price: found.price }); continue; }
+      // 2. quote, 3. book; one new quote if the first expires, one replay if the answer is lost
+      let result = null;
+      for (let quoteTry = 1; quoteTry <= 2 && !result; quoteTry++) {
+        const q = await call('POST', '/quotes', { body: { from_postcode: $env.WAREHOUSE_POSTCODE, to_postcode: d.postcode,
+                                                        volume_m3: Number(d.volume_m3), weight_kg: Number(d.weight_kg) } });
+        steps.push(`quote ${quoteTry}: ${q.status === 201 ? '$' + q.body.price : said(q)}`);
+        if (q.status !== 201) { result = { outcome: transient(q) ? 'retry' : 'review', error: `quote: ${said(q)}`, retry_after: q.retryAfter }; break; }
+        const key = `kivi-delivery-${d.id}-${q.body.quote_id}`;
+        const body = { quote_id: q.body.quote_id, reference, pickup_date: String(d.run_date).slice(0, 10) };
+        let b = await call('POST', '/bookings', { body, headers: { 'Idempotency-Key': key } });
+        steps.push(`book: ${said(b)}`);
+        if (b.status === null || b.status >= 500) {
+          b = await call('POST', '/bookings', { body, headers: { 'Idempotency-Key': key } });   // same key: can't book twice
+          steps.push(`book again, same key: ${said(b)}${b.replayed ? ' (carrier replayed its answer)' : ''}`);
+        }
+        if (b.status === 201 || b.status === 200) result = { outcome: 'booked', carrier_ref: b.body.booking_ref, price: b.body.price };
+        else if (b.status === 409 && quoteTry === 1) continue;   // quote expired: get a new one
+        else result = { outcome: transient(b) ? 'retry' : 'review', error: `booking: ${said(b)}`, retry_after: b.retryAfter };
+      }
+      out(result || { outcome: 'review', error: 'quote expired twice' });
+    }
+    return [{ json: { results } }];
+""", [880, 0])
+rec = sql(w, "Save the outcomes", "SELECT kivi_record_freight($1::jsonb) AS r", [1100, 0], "[JSON.stringify($json.results)]")
+week = sql(w, "The week ahead", """
+    SELECT run_date::text AS run_date, zone, orders, volume_m3, capacity_m3, installs, install_slots
+    FROM v_truck_runs WHERE run_date BETWEEN $1::date AND $1::date + 7 ORDER BY run_date, zone
+""", [1320, 0], "[$('Settings').first().json.today]", executeOnce=True, alwaysOutputData=True)
+summ = code(w, "Tell dispatch", r"""
+    const this_ = this;
+""" + CHAT_JS + r"""
+    const plan = $('Plan deliveries').first().json.plan;
+    const f = $('Save the outcomes').first().json.r;
+    const runs = $('The week ahead').all().map((i) => i.json).filter((r) => r.run_date);
+    const day = (d) => new Date(String(d).slice(0, 10) + 'T12:00:00+11:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Australia/Sydney' });
+    const lines = runs.map((r) => `${day(r.run_date)} ${r.zone}: ${r.orders} order${Number(r.orders) === 1 ? '' : 's'}, ${Number(r.volume_m3).toFixed(1)} of ${Number(r.capacity_m3).toFixed(0)} m3, ${r.installs} of ${r.install_slots} installs`);
+    const truck = plan.planned.filter((p) => p.method === 'truck').length;
+    const freight = plan.planned.filter((p) => p.method === 'freight').length;
+    const needs = [
+      ...f.review.map((r) => `${r.order}: book freight by phone (${r.reason})`),
+      ...plan.no_postcode.map((o) => `${o}: no delivery postcode`),
+      ...plan.waiting_for_stock.map((w) => `${w.order}: ${w.reason}${w.sku ? ' (' + w.sku + ')' : ''}`),
+    ];
+    const text = `Delivery plan: ${truck} on the truck, ${freight} by freight; freight booked ${f.booked}, ` +
+                 `cancelled ${f.cancelled}, retrying ${f.retrying}, needs a person ${f.needs_review}. ` +
+                 (plan.freed ? `${plan.freed} cancelled order${plan.freed === 1 ? '' : 's'} gave a truck slot back.` : '') +
+                 (lines.length ? '\n' + lines.join('\n') : '') +
+                 (needs.length ? '\nNeeds a person:\n' + needs.slice(0, 15).map((n) => '- ' + n).join('\n') +
+                   (needs.length > 15 ? `\n...and ${needs.length - 15} more` : '') : '');
+    const posted = await post(text);
+    return [{ json: { planned_truck: truck, planned_freight: freight, ...f, freed: plan.freed,
+                      freight_to_cancel: plan.freight_to_cancel, no_postcode: plan.no_postcode, waiting_for_stock: plan.waiting_for_stock,
+                      runs, text, chat_posted: posted, freight_results: $('Book and cancel freight').first().json.results } }];
+""", [1540, 0])
+lg = log(w, "Log the run", "delivery_plan", "$('Tell dispatch').first().json.needs_review ? 'warn' : 'info'",
+         "$('Tell dispatch').first().json.text.split('\\n')[0]", "null",
+         "{ booked: $('Tell dispatch').first().json.booked, needs_review: $('Tell dispatch').first().json.needs_review }", [1760, 0])
+res = code(w, "Result", "return [{ json: $('Tell dispatch').first().json }];", [1980, 0])
+w.link(sch, st)
+w.link(rn, st)
+w.chain(st, plan, claim, book, rec, week, summ, lg, res)
 workflows.append(w)
 
 

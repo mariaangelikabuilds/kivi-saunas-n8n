@@ -19,7 +19,9 @@ later can find what it does, what it touches and what to check when it breaks.
 | 11 | [Ask the database](11-ask-the-database.md) | Question webhook | `ai_questions`, chat on refusals (reads `analytics` views only) |
 | 12 | [Retry queue](12-retry-queue.md) | Every 5 min / run now | `retry_queue`, payments, Zoho Books payments, chat |
 | 13 | [Zoho Books payment sync](13-zoho-books-payment-sync.md) | Zoho Books webhook (shared secret) | payments, invoices, bank lines, `dq_issues`, chat |
-| 90 | [Zoho access token](90-zoho-access-token.md) | Called by 01, 02, 03, 08, 09, 12, 13 | token cache in `sync_state` |
+| 14 | [PO approvals](14-po-approvals.md) | Every 15 min / run now / approval link | `po_approvals`, purchase orders, Zoho Books POs, chat |
+| 15 | [Delivery planning](15-delivery-planning.md) | Weekdays 6:00 / run now | `deliveries`, carrier bookings, chat |
+| 90 | [Zoho access token](90-zoho-access-token.md) | Called by 01, 02, 03, 08, 09, 12, 13, 14 | token cache in `sync_state` |
 
 All times are Sydney time (`GENERIC_TIMEZONE=Australia/Sydney`). Every workflow except 00
 names 00 as its error workflow, and every one writes what it did to `integration_log`.

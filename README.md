@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/header-dark.png">
+  <img alt="Kivi Saunas / Operations. The back office of a made-up sauna importer, run on n8n: 17 workflows, 31 tables, every end-to-end check passing." src="docs/img/header-light.png">
+</picture>
+
 # Kivi Saunas operations automation (n8n)
 
 I built this to show how I'd run the back office of a small importer on n8n. Kivi Saunas is made up: it imports European saunas, heaters and accessories and has a showroom in Sydney and a warehouse in Nowra. The workflows connect its web shop, Zoho CRM, Zoho Books, a help desk, a bank statement, an AI model, Google Cloud Storage and a team chat to one PostgreSQL operations database, and they keep an eye on that data for mistakes.
@@ -13,6 +18,7 @@ I build n8n automations that a small business can trust with its orders and its 
 - The AI reads customer enquiries, but it can't invent a product or set a price. I gave it 8 wrong answers on purpose and the checks caught all 8 ([AI triage](docs/ai-triage.md)).
 - The bank statement gets matched to invoices, and every line that can't be matched comes with a reason a person can act on ([workflow 09](docs/workflows/09-bank-reconciliation.md)).
 - Bad data gets found every night and tracked until someone fixes it ([data checks](docs/workflows/06-nightly-data-checks.md)).
+- A $60,000 purchase order needs a yes from ops and finance in chat. If someone's away it goes to their backup after a business day, and the person who raised it can't approve it ([workflow 14](docs/workflows/14-po-approvals.md)).
 
 If you only have five minutes:
 
@@ -20,7 +26,7 @@ If you only have five minutes:
 2. Read the [INC-001 incident write-up](docs/incidents/INC-001-duplicate-web-orders.md) to see how I troubleshoot from the logs to the root cause.
 3. Look at [Ask the database](docs/ask-the-database.md) to see how I let an AI write SQL without letting it break anything.
 4. Open [db/functions.sql](db/functions.sql) for the SQL behind the bank matching, the retry queue and the Books sync.
-5. Check [What I tested](#what-i-tested): 198 checks, all passing on the last run.
+5. Check [What I tested](#what-i-tested): 237 checks, all passing on the last run.
 
 ## The workflows
 
@@ -39,10 +45,23 @@ If you only have five minutes:
 | 11 Ask the database | Answers questions in plain English: the AI writes the SQL, and it's checked and run read-only on reporting views with no personal details |
 | 12 Retry queue | Retries Zoho Books payments that failed, with backoff, without ever paying twice, and hands them to a person after 8 tries |
 | 13 Zoho Books payment sync | Takes Books' webhooks for payments made or deleted in Books, keeps our records in line and reports balance drift |
+| 14 PO approvals | Asks the right people to approve a purchase order in chat, reminds them, hands it to a backup when they're away, then sends it to the supplier through Zoho Books |
+| 15 Delivery planning | Fills the Nowra truck runs by area and capacity, books freight for everything else, and cancels the booking if the order is cancelled |
 | 00 Error handler | Logs any failure in any workflow and posts it to chat |
 | 90 Zoho access token | Shared OAuth token cache and refresh for the Zoho workflows |
 
 Every workflow has its own page in [docs/workflows](docs/workflows/README.md), and the same notes sit on a sticky note inside n8n.
+
+## The status page
+
+Workflow 07 feeds a small status page at http://localhost:8080. It shows today's orders and revenue, what's waiting on a person, the open data issues, when each workflow last ran, and the latest warnings and errors. It follows your system's light or dark setting and works on a phone.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/status-desktop-dark.png">
+  <img alt="The Kivi Saunas operations status page on a desktop: four figures across the top, a table of work waiting on a person, open data issues, workflow runs and recent warnings." src="docs/img/status-desktop-light.png">
+</picture>
+
+<img alt="The same status page on a phone, with the tables stacked." src="docs/img/status-phone.png" width="300">
 
 ## Quick start
 
@@ -135,14 +154,16 @@ To run the whole test suite from a clean database (it takes about 10 minutes):
  Web shop ──webhook──▶ ┌──────────────┐ ──OAuth / REST──▶ Zoho CRM   (mock or real)
  Enquiries ─webhook──▶ │              │ ──REST─────────▶ Zoho Books (mock or real)
  Help desk ─signed──▶  │     n8n      │ ──REST─────────▶ Claude API (mock or real)
- Bank CSV ──webhook──▶ │ 15 workflows │ ──JWT / REST───▶ Cloud Storage (emulator or real)
+ Bank CSV ──webhook──▶ │ 17 workflows │ ──JWT / REST───▶ Cloud Storage (emulator or real)
  Schedules ──────────▶ │              │ ──webhook──────▶ Team chat  (mock)
+ Approval links ─────▶ │              │ ──REST─────────▶ Freight carrier (mock)
  Zoho Books ─webhook─▶ │              │
                        └──────┬───────┘
                               │ SQL
                        ┌──────▼───────┐
                        │  PostgreSQL  │  orders, stock, POs, invoices, payments, tickets,
-                       │   kivi_ops   │  enquiries, ai_runs, bank lines, retry_queue, logs
+                       │   kivi_ops   │  enquiries, ai_runs, bank lines, retry_queue, logs,
+                       │              │  approvals, deliveries
                        └──────▲───────┘
  Status page (HTML) ──GET /webhook/ops-status (workflow 07)
 ```
@@ -162,6 +183,7 @@ A few choices worth knowing about:
 | n8n (current `n8nio/n8n` image), every workflow, credential and setting | Zoho CRM and Zoho Books **by default**. `mock-apis/server.js` copies the shapes in Zoho's public API docs (CRM v8: `fields` required, no line items in list calls, `Ordered_Items` on the record, 204 for no data; Books v3: `customer_id` and `item_id` required, `page_context`; OAuth errors as HTTP 200). Its error codes are simpler than Zoho's. With `.env.zoho` the workflows call real Zoho instead |
 | PostgreSQL 17 with all the schema, functions, checks, reports and fixes | The web shop, help desk, bank statement (a generated CSV) and team chat (a webhook that stores messages) |
 | Google's service-account sign-in and the Cloud Storage JSON API calls | Cloud Storage **by default** (`fake-gcs-server`, same API) and Google's token endpoint (a mock that checks the JWT's signature and claims). With `.env.gcp` the workflow uses a real bucket |
+| | A freight carrier's booking API (quotes, bookings with idempotency keys, 429s, timeouts and expired quotes on request) |
 | | The Claude API **by default**: a mock with fixed answers for each test enquiry, 8 of them wrong on purpose. With `.env.ai` it's the real API |
 | The test suite, which drives every workflow through its real webhooks | The business, its products, customers and orders (generated and made up) |
 
@@ -177,6 +199,7 @@ It's all plain PostgreSQL that you can open and run on its own:
 |---|---|
 | [db/schema.sql](db/schema.sql) | 26 tables with keys, checks and comments: orders, lines, stock, movements, POs, invoices, payments, tickets, enquiries, AI runs, quotes, bank lines and matches, the retry queue, Books deletion tombstones, AI questions, exports and logs (plus `fix_audit`, which the fixes create) |
 | [db/functions.sql](db/functions.sql) | The PL/pgSQL functions the workflows call. Web order and CRM upserts, each in one transaction. Ticket matching, draft POs, and AI triage results with quote pricing. **Bank reconciliation** (`kivi_reconcile_bank`): matching by reference, across several invoices, and by amount plus surname using word tokens, with outstanding balances and a reason for every line it won't match. The **retry queue** (`kivi_claim_retry_jobs` with `SKIP LOCKED`, `kivi_finish_retry_jobs`, and the backoff in `kivi_retry_delay`). **Books webhooks** (`kivi_apply_books_payment_event`, which is safe to repeat and uses advisory locks and tombstones). Views such as `v_reorder_suggestions` (CTEs) and `v_orders_to_invoice` (`json_agg`) |
+| [db/logistics.sql](db/logistics.sql) | 5 more tables and the functions for workflows 14 and 15: approval rules by amount, business hours with public holidays, reminder and backup timers, one-time links stored as hashes, and the delivery planner that packs truck runs by area, weekday and cubic metres before the rest goes to freight |
 | [db/analytics.sql](db/analytics.sql) | Reporting views for workflow 11 with no personal details, the `kivi_reader` role, and `analytics.run_readonly()`, which refuses a writable connection and has an EXPLAIN cost limit and a row cap |
 | [gcp/bigquery.sql](gcp/bigquery.sql) | BigQuery for the export: an external table over the day folders, a partitioned and clustered table, a reconciliation query and a window-function report (not run here) |
 | [db/checks/data_quality.sql](db/checks/data_quality.sql) | 12 data checks (duplicates, stock drift, invoice vs order totals, overpayments and more), tracking when each issue was first seen and when it was resolved |
@@ -189,7 +212,7 @@ psql postgresql://kivi:kivi_local_only@localhost:5433/kivi_ops -f db/reports/04_
 
 ## What I tested
 
-`./scripts/test.sh` starts from an empty database and runs **198 checks**. All of them passed on the last run. The main ones:
+`./scripts/test.sh` starts from an empty database and runs **237 checks**. All of them passed on the last run. The main ones:
 
 - Web intake: created, duplicate, wrong total, fractional quantity, unknown SKU, wrong key, email normalised, stock reserved, CRM contact linked after answering.
 - INC-001 regression: a CRM that takes 12 s still gets a 0.1 s answer, and 3 deliveries of the same order at once make 1 order.
@@ -207,13 +230,16 @@ psql postgresql://kivi:kivi_local_only@localhost:5433/kivi_ops -f db/reports/04_
 - Google Cloud export: the files match the database and read back with matching checksums, there are no personal details in them, a re-run replaces files instead of doubling them, bad dates and a badly signed JWT are refused, and when storage is down it's recorded and alerted and a re-run recovers.
 - Ask the database: good answers are checked against the raw tables, a wrong column is fixed on the second try, and an invented figure is held back. SQL that deletes, reads customers, hides a second statement or a comment, calls a server function, costs too much or runs too long is refused or stopped. The read-only login is tested on its own too.
 - Retry queue: Books down, Retry-After, Books back, Books saving a payment but answering 504 (found, not sent again), running out of tries, paid by hand while waiting, three runs at once, and a run that died holding a job. None of them pays twice.
+- PO approvals: who gets asked at each amount, the person who raised a PO never approving it, a chat link preview that can't approve anything, a PO edited after the links went out, reminders and a hand-off to the backup counted in business hours with public holidays, a link clicked twice, a rejection with its reason, an expired request asked again, and Books down when the PO is sent. Each approved PO reaches Books and the supplier once.
+- Delivery planning: truck runs filled by area, weekday and cubic metres without going over, holidays skipped, a second plan changing nothing, cancelled orders giving their slot back or cancelling their freight, and the carrier failing every way the mock can (expired quote, saved then timed out, 429, a postcode it won't serve, and a crash after booking). None of them books twice.
 - Books sync: payments entered and deleted by hand, the same webhook twice, webhooks out of order, a lost webhook found as balance drift, a webhook for a payment still in the retry queue, a reconciled payment deleted in Books, an unknown invoice and a wrong secret.
 
-The end-to-end tests also caught three bugs while I was building this. They're fixed now and covered by tests:
+The end-to-end tests also caught four bugs while I was building this. They're fixed now and covered by tests:
 
 1. The "run now" webhooks gave back the chat message's reply instead of the workflow's result, because n8n returns whatever node ran last. Each workflow now ends with a summary node.
 2. Workflow 02 refreshed the Zoho token after a 401 but kept the new one to itself, so workflow 03 kept using the revoked token. The token now goes back into the shared cache, and 03 clears the cache when Books says 401.
 3. The seed data put a price typo inside one of the duplicate order pairs, so the "duplicate" didn't match its original. Duplicates are now kept identical.
+4. Delivery dates came out a day early. Postgres dates reached n8n as midnight UTC, which is the day before in Sydney, so a Tuesday run showed up as Monday and the freight pickup was booked for the wrong day. The queries now hand n8n the date as plain text.
 
 What I haven't tested: a live Zoho account (including a real Books workflow rule sending the webhooks), the real Claude API, a real Google Cloud project, BigQuery, a real web shop, help desk or bank feed, and n8n in queue mode or under load. The code is written for Zoho, the Claude API and Google Cloud, and the setup steps for each are above.
 
@@ -240,18 +266,19 @@ workflows/                the n8n workflows (JSON, generated by scripts/build_wo
 n8n/credentials.json      local demo credentials, imported by setup
 db/schema.sql             tables
 db/functions.sql          ingest and upsert functions, views, retry queue, Books sync
+db/logistics.sql          PO approvals and delivery planning: tables, timers, planner
 db/analytics.sql          read-only reporting views and role for Ask the database
 db/checks/                the 12 data checks
 db/reports/               7 reporting queries
 db/fixes/                 audited one-off data fixes
 db/seed.sql               generated demo data (with planted mistakes)
 analysis/                 Python anomaly report and its tests; the AI evaluation report
-mock-apis/                mock Zoho, Claude API, Google token endpoint, chat, and the status page
+mock-apis/                mock Zoho, Claude API, Google token endpoint, freight carrier, chat, and the status page
 tests/test_e2e.py         end-to-end tests
 docs/                     workflow pages, Zoho, Books sync, AI, Ask the database and Google Cloud guides, incident write-up,
-                          seeded-issue answer key
+                          seeded-issue answer key, and the README images (docs/img)
 ```
 
 ## How I built it
 
-I used an AI coding assistant (Claude Code) while building this. I didn't take its word for anything: every behaviour described here is checked by the test suite, and that's how the three bugs above got caught.
+I used an AI coding assistant (Claude Code) while building this. I didn't take its word for anything: every behaviour described here is checked by the test suite, and that's how the four bugs above got caught.

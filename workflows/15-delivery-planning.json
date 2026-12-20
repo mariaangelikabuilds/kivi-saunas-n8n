@@ -1,0 +1,359 @@
+{
+  "id": "kivi15deliveries",
+  "name": "15 Delivery planning",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi15deliveries-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 15 Delivery planning  (6:00 on weekdays, or POST /webhook/ops/run/delivery-plan)\nPaid orders leave the Nowra warehouse on our own truck (set runs by area and weekday) or\nwith a freight carrier.\n\n1. **Plan** in SQL (`kivi_plan_deliveries`), oldest order first:\n   - cancelled orders give their truck slot back; a booked freight is marked for cancelling\n   - stock: each order takes Nowra stock in turn; if it's short, the earliest sent PO sets\n     the date (expected + 2 days); no stock and no PO: not planned, reported\n   - truck: the first run for its postcode's zone, within 14 days, that still has room\n     (m3) and an install slot if our crew assembles it; otherwise freight\n   - re-running is safe: one live delivery per order (unique index), one planner at a time\n2. **Freight**: quote, then book with an `Idempotency-Key`. Before booking, it asks the\n   carrier for a booking with our reference (an earlier try may have landed). An expired\n   quote (409) gets one new quote; a timeout is replayed once with the same key, which the\n   carrier answers with the booking it already made; 429 waits for Retry-After; after 5\n   failed tries a person books it by phone.\n3. Tells dispatch the week ahead (each run: orders, m3 used, installs) and what needs a person.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi15deliveries-n02",
+      "name": "Weekdays at 6:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * 1-5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi15deliveries-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/delivery-plan",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "aa5082bc-f260-5067-bc5e-db82f01bad6a"
+    },
+    {
+      "id": "kivi15deliveries-n04",
+      "name": "Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Run by hand: {\"today\": \"2026-12-21\"} to plan as of another day\nconst b = $json.body || {};\nconst today = b.today || new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });\nreturn [{ json: { today } }];\n"
+      }
+    },
+    {
+      "id": "kivi15deliveries-n05",
+      "name": "Plan deliveries",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kivi_plan_deliveries($1::date) AS plan",
+        "options": {
+          "queryReplacement": "={{ [$json.today] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi15deliveries-n06",
+      "name": "Freight to book or cancel",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, order_number, status, postcode, volume_m3, weight_kg, needs_install, run_date::text AS run_date, carrier_ref, attempts FROM kivi_claim_freight(20)",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi15deliveries-n07",
+      "name": "Book and cancel freight",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const helpers = this.helpers;\nconst base = $env.FREIGHT_API_URL;\nasync function call(method, path, { qs, body, headers = {} } = {}) {\n  try {\n    const res = await helpers.httpRequest({ method, url: `${base}${path}`, qs, body, json: true, timeout: 15000,\n      headers: { Authorization: `Bearer ${$env.FREIGHT_API_KEY}`, ...headers }, returnFullResponse: true, ignoreHttpStatusErrors: true });\n    return { status: res.statusCode, body: res.body, retryAfter: Number((res.headers || {})['retry-after']) || null,\n             replayed: (res.headers || {})['idempotent-replayed'] === 'true' };\n  } catch (e) { return { status: null, body: null, error: e.message }; }\n}\nconst said = (r) => r.status === null ? `no answer (${r.error})` : `HTTP ${r.status} ${(r.body && (r.body.message || r.body.error)) || ''}`.trim();\nconst transient = (r) => r.status === null || r.status === 429 || r.status >= 500;\nconst jobs = $('Freight to book or cancel').all().map((i) => i.json).filter((j) => j.id);\nconst results = [];\nfor (const d of jobs) {\n  const steps = [];\n  const out = (o) => results.push({ id: d.id, order_number: d.order_number, steps, ...o });\n  if (d.status === 'cancel_requested') {\n    const r = await call('DELETE', `/bookings/${d.carrier_ref}`);\n    steps.push(`cancel: ${said(r)}`);\n    if (r.status === 200 || r.status === 404) out({ outcome: 'cancelled' });\n    else out({ outcome: transient(r) ? 'retry' : 'review', error: said(r), retry_after: r.retryAfter });\n    continue;\n  }\n  const reference = `KIVI-D${d.id}`;\n  // 1. did an earlier try land? (a timeout can come after the carrier saved the booking)\n  const look = await call('GET', '/bookings', { qs: { reference } });\n  if (look.status !== 200) { out({ outcome: 'retry', error: `lookup: ${said(look)}`, retry_after: look.retryAfter }); continue; }\n  const found = (look.body.bookings || []).find((b) => b.reference === reference && b.status === 'booked');\n  if (found) { steps.push('found an earlier booking'); out({ outcome: 'booked', carrier_ref: found.booking_ref, price: found.price }); continue; }\n  // 2. quote, 3. book; one new quote if the first expires, one replay if the answer is lost\n  let result = null;\n  for (let quoteTry = 1; quoteTry <= 2 && !result; quoteTry++) {\n    const q = await call('POST', '/quotes', { body: { from_postcode: $env.WAREHOUSE_POSTCODE, to_postcode: d.postcode,\n                                                    volume_m3: Number(d.volume_m3), weight_kg: Number(d.weight_kg) } });\n    steps.push(`quote ${quoteTry}: ${q.status === 201 ? '$' + q.body.price : said(q)}`);\n    if (q.status !== 201) { result = { outcome: transient(q) ? 'retry' : 'review', error: `quote: ${said(q)}`, retry_after: q.retryAfter }; break; }\n    const key = `kivi-delivery-${d.id}-${q.body.quote_id}`;\n    const body = { quote_id: q.body.quote_id, reference, pickup_date: String(d.run_date).slice(0, 10) };\n    let b = await call('POST', '/bookings', { body, headers: { 'Idempotency-Key': key } });\n    steps.push(`book: ${said(b)}`);\n    if (b.status === null || b.status >= 500) {\n      b = await call('POST', '/bookings', { body, headers: { 'Idempotency-Key': key } });   // same key: can't book twice\n      steps.push(`book again, same key: ${said(b)}${b.replayed ? ' (carrier replayed its answer)' : ''}`);\n    }\n    if (b.status === 201 || b.status === 200) result = { outcome: 'booked', carrier_ref: b.body.booking_ref, price: b.body.price };\n    else if (b.status === 409 && quoteTry === 1) continue;   // quote expired: get a new one\n    else result = { outcome: transient(b) ? 'retry' : 'review', error: `booking: ${said(b)}`, retry_after: b.retryAfter };\n  }\n  out(result || { outcome: 'review', error: 'quote expired twice' });\n}\nreturn [{ json: { results } }];\n"
+      }
+    },
+    {
+      "id": "kivi15deliveries-n08",
+      "name": "Save the outcomes",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kivi_record_freight($1::jsonb) AS r",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.results)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi15deliveries-n09",
+      "name": "The week ahead",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT run_date::text AS run_date, zone, orders, volume_m3, capacity_m3, installs, install_slots\nFROM v_truck_runs WHERE run_date BETWEEN $1::date AND $1::date + 7 ORDER BY run_date, zone",
+        "options": {
+          "queryReplacement": "={{ [$('Settings').first().json.today] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi15deliveries-n10",
+      "name": "Tell dispatch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const this_ = this;\n\nasync function post(text) {\n  try {\n    await this_.helpers.httpRequest({ method: 'POST', url: $env.CHAT_WEBHOOK_URL, body: { text }, json: true, timeout: 10000 });\n    return true;\n  } catch (e) { return false; }\n}\n\nconst plan = $('Plan deliveries').first().json.plan;\nconst f = $('Save the outcomes').first().json.r;\nconst runs = $('The week ahead').all().map((i) => i.json).filter((r) => r.run_date);\nconst day = (d) => new Date(String(d).slice(0, 10) + 'T12:00:00+11:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Australia/Sydney' });\nconst lines = runs.map((r) => `${day(r.run_date)} ${r.zone}: ${r.orders} order${Number(r.orders) === 1 ? '' : 's'}, ${Number(r.volume_m3).toFixed(1)} of ${Number(r.capacity_m3).toFixed(0)} m3, ${r.installs} of ${r.install_slots} installs`);\nconst truck = plan.planned.filter((p) => p.method === 'truck').length;\nconst freight = plan.planned.filter((p) => p.method === 'freight').length;\nconst needs = [\n  ...f.review.map((r) => `${r.order}: book freight by phone (${r.reason})`),\n  ...plan.no_postcode.map((o) => `${o}: no delivery postcode`),\n  ...plan.waiting_for_stock.map((w) => `${w.order}: ${w.reason}${w.sku ? ' (' + w.sku + ')' : ''}`),\n];\nconst text = `Delivery plan: ${truck} on the truck, ${freight} by freight; freight booked ${f.booked}, ` +\n             `cancelled ${f.cancelled}, retrying ${f.retrying}, needs a person ${f.needs_review}. ` +\n             (plan.freed ? `${plan.freed} cancelled order${plan.freed === 1 ? '' : 's'} gave a truck slot back.` : '') +\n             (lines.length ? '\\n' + lines.join('\\n') : '') +\n             (needs.length ? '\\nNeeds a person:\\n' + needs.slice(0, 15).map((n) => '- ' + n).join('\\n') +\n               (needs.length > 15 ? `\\n...and ${needs.length - 15} more` : '') : '');\nconst posted = await post(text);\nreturn [{ json: { planned_truck: truck, planned_freight: freight, ...f, freed: plan.freed,\n                  freight_to_cancel: plan.freight_to_cancel, no_postcode: plan.no_postcode, waiting_for_stock: plan.waiting_for_stock,\n                  runs, text, chat_posted: posted, freight_results: $('Book and cancel freight').first().json.results } }];\n"
+      }
+    },
+    {
+      "id": "kivi15deliveries-n11",
+      "name": "Log the run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['15 Delivery planning', $execution.id, 'delivery_plan', $('Tell dispatch').first().json.needs_review ? 'warn' : 'info', $('Tell dispatch').first().json.text.split('\\n')[0], null, JSON.stringify({ booked: $('Tell dispatch').first().json.booked, needs_review: $('Tell dispatch').first().json.needs_review })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi15deliveries-n12",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Tell dispatch').first().json }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Weekdays at 6:00": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Plan deliveries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan deliveries": {
+      "main": [
+        [
+          {
+            "node": "Freight to book or cancel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Freight to book or cancel": {
+      "main": [
+        [
+          {
+            "node": "Book and cancel freight",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book and cancel freight": {
+      "main": [
+        [
+          {
+            "node": "Save the outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save the outcomes": {
+      "main": [
+        [
+          {
+            "node": "The week ahead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "The week ahead": {
+      "main": [
+        [
+          {
+            "node": "Tell dispatch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell dispatch": {
+      "main": [
+        [
+          {
+            "node": "Log the run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the run": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

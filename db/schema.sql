@@ -26,7 +26,11 @@ CREATE TABLE products (
     unit_price      numeric(10,2) NOT NULL,   -- AUD ex GST, list price
     reorder_point   int  NOT NULL,
     reorder_qty     int  NOT NULL,
-    active          boolean NOT NULL DEFAULT true
+    active          boolean NOT NULL DEFAULT true,
+    -- for delivery planning (workflow 15); filled in db/logistics.sql
+    weight_kg       numeric(7,1)  NOT NULL DEFAULT 0,
+    volume_m3       numeric(6,3)  NOT NULL DEFAULT 0,   -- packed, on the truck
+    needs_install   boolean NOT NULL DEFAULT false      -- our crew assembles it on site
 );
 
 CREATE TABLE customers (
@@ -53,6 +57,7 @@ CREATE TABLE orders (
     subtotal        numeric(12,2) NOT NULL,   -- ex GST
     gst             numeric(12,2) NOT NULL,
     total           numeric(12,2) NOT NULL,   -- inc GST
+    delivery_postcode text,                   -- where it goes (workflow 15)
     created_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX orders_external_ref_idx ON orders (source_system, external_ref);
@@ -76,7 +81,10 @@ CREATE TABLE purchase_orders (
     status          text NOT NULL CHECK (status IN ('draft', 'sent', 'received', 'cancelled')),
     created_at      timestamptz NOT NULL DEFAULT now(),
     expected_at     date,
-    created_by      text NOT NULL DEFAULT 'manual'
+    created_by      text NOT NULL DEFAULT 'manual',
+    approved_at     timestamptz,              -- every approval it needed is in (workflow 14)
+    books_po_id     text,                     -- the purchase order in Zoho Books, once sent
+    sent_at         timestamptz
 );
 
 CREATE TABLE po_lines (
