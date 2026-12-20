@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kivi Saunas · Operations status</title>
+<style>
+  :root {
+    --bg: #f6f4f1; --card: #ffffff; --ink: #1f2328; --muted: #6b6f76; --line: #e4e0da;
+    --high: #b42318; --medium: #b54708; --low: #475467; --ok: #067647; --accent: #8a4b2a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #16181c; --card: #1f2227; --ink: #eceae6; --muted: #9a9ea6; --line: #2e3238;
+            --high: #f97066; --medium: #fdb022; --low: #98a2b3; --ok: #47cd89; --accent: #e3a27a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 20px 24px 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 20px; }
+  h1 span { color: var(--accent); }
+  .muted { color: var(--muted); font-size: 13px; }
+  main { padding: 8px 24px 32px; display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .kpi { grid-column: span 4; }
+  .kpi .value { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .wide { grid-column: span 6; }
+  .full { grid-column: span 12; }
+  @media (max-width: 800px) { .kpi, .wide { grid-column: span 12; } }
+  h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid currentColor; }
+  .high { color: var(--high); } .medium { color: var(--medium); } .low, .info { color: var(--low); }
+  .warn { color: var(--medium); } .error { color: var(--high); } .ok { color: var(--ok); }
+  #error { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>Kivi Saunas</span> · operations status</h1>
+  <span class="muted" id="updated">Loading…</span>
+  <span class="muted">Demo data · fictional company</span>
+</header>
+<main>
+  <div class="card full error" id="error"></div>
+  <div class="card kpi"><h2>Orders today</h2><div class="value" id="orders-today">–</div></div>
+  <div class="card kpi"><h2>Orders, last 7 days</h2><div class="value" id="orders-7d">–</div></div>
+  <div class="card kpi"><h2>Revenue, last 7 days (inc GST)</h2><div class="value" id="revenue-7d">–</div></div>
+  <div class="card wide">
+    <h2>Open data issues</h2>
+    <table><thead><tr><th>Check</th><th>Severity</th><th class="num">Open</th></tr></thead><tbody id="issues"></tbody></table>
+  </div>
+  <div class="card wide">
+    <h2>Workflows: last activity</h2>
+    <table><thead><tr><th>Workflow</th><th>When</th><th>Last message</th></tr></thead><tbody id="workflows"></tbody></table>
+  </div>
+  <div class="card full">
+    <h2>Recent warnings and errors</h2>
+    <table><thead><tr><th>When</th><th>Workflow</th><th>Level</th><th>Message</th></tr></thead><tbody id="problems"></tbody></table>
+  </div>
+</main>
+<script src="/config.js"></script>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const when = (t) => new Date(t).toLocaleString('en-AU', { timeZone: 'Australia/Sydney', dateStyle: 'medium', timeStyle: 'short' });
+  const aud = new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD', maximumFractionDigits: 0 });
+
+  async function load() {
+    try {
+      const res = await fetch(window.KIVI_STATUS_URL);
+      if (!res.ok) throw new Error(`Status API returned ${res.status}`);
+      const s = await res.json();
+      $('error').style.display = 'none';
+      $('updated').textContent = 'Updated ' + when(s.generated_at) + ' Sydney time';
+      $('orders-today').textContent = s.orders_today;
+      $('orders-7d').textContent = s.orders_7d;
+      $('revenue-7d').textContent = aud.format(s.revenue_7d);
+      $('issues').innerHTML = s.open_issues.length
+        ? s.open_issues.map((i) => `<tr><td>${esc(i.check_name)}</td><td><span class="pill ${esc(i.severity)}">${esc(i.severity)}</span></td><td class="num">${i.n}</td></tr>`).join('')
+        : '<tr><td colspan="3" class="ok">No open issues</td></tr>';
+      $('workflows').innerHTML = s.workflows.map((w) =>
+        `<tr><td>${esc(w.workflow)}</td><td>${when(w.last_activity)}</td><td class="${esc(w.level)}">${esc(w.message)}</td></tr>`).join('');
+      $('problems').innerHTML = s.recent_problems.length
+        ? s.recent_problems.map((p) => `<tr><td>${when(p.created_at)}</td><td>${esc(p.workflow)}</td><td class="${esc(p.level)}">${esc(p.level)}</td><td>${esc(p.message)}</td></tr>`).join('')
+        : '<tr><td colspan="4" class="ok">Nothing in the log</td></tr>';
+    } catch (e) {
+      $('error').style.display = 'block';
+      $('error').textContent = 'Could not load status: ' + e.message + '. Is n8n running and workflow 07 published?';
+    }
+  }
+  load();
+  setInterval(load, 30000);
+</script>
+</body>
+</html>

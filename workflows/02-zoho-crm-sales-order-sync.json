@@ -1,0 +1,487 @@
+{
+  "id": "kivi02crmsync000",
+  "name": "02 Zoho CRM sales order sync",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi02crmsync000-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 02 Zoho CRM sales order sync  (every 15 min, or POST /webhook/ops/run/crm-sync)\nShowroom, phone and trade sales are entered in Zoho CRM as Sales Orders. This copies new\nand changed ones into the operations database.\n\n1. Reads the last sync time (`sync_state`) and gets an access token (sub-workflow 90).\n2. **Fetches page by page** (`If-Modified-Since`), retrying 429 rate-limit responses with\n   back-off, and refreshing the token once on a 401.\n3. Maps CRM fields to our order model (status, channel, lines, ex-GST amounts).\n4. Upserts each order with `kivi_upsert_crm_order()`: created / updated / unchanged /\n   rejected (unknown SKU).\n5. Moves the cursor forward, logs counts, and alerts the team about rejected records so\n   someone fixes them in the CRM (editing the record there brings it back into the next sync).",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n02",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/crm-sync",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "00591783-7bd7-5d90-ad49-a3d0c12aacd3"
+    },
+    {
+      "id": "kivi02crmsync000-n04",
+      "name": "Read sync cursor",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT value AS modified_since FROM sync_state WHERE key = 'zoho_crm.sales_orders.modified_since'",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "kivi02crmsync000-n05",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n06",
+      "name": "Fetch changed sales orders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Pages through /crm/v2/Sales_Orders. Handles: 204 (nothing changed), 429 (rate limit:\n// wait and retry with back-off), 401 (token expired early: refresh once and retry).\nconst base = $env.ZOHO_API_URL;\nconst since = $('Read sync cursor').first().json.modified_since;\nlet token = $json.access_token;\nconst helpers = this.helpers;\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst events = [];\nlet newToken = null;\n\nasync function refreshToken() {\n  const res = await helpers.httpRequest({\n    method: 'POST', url: `${$env.ZOHO_ACCOUNTS_URL}/oauth/v2/token`, json: true,\n    qs: { grant_type: 'refresh_token', client_id: $env.ZOHO_CLIENT_ID,\n          client_secret: $env.ZOHO_CLIENT_SECRET, refresh_token: $env.ZOHO_REFRESH_TOKEN },\n  });\n  events.push('token refreshed after 401');\n  // Hand the new token back so the cache is updated for the other workflows too.\n  newToken = { access_token: res.access_token,\n               expires_at: new Date(Date.now() + res.expires_in * 1000).toISOString() };\n  return res.access_token;\n}\n\nasync function getPage(page) {\n  let refreshed = false;\n  for (let attempt = 1; attempt <= 5; attempt++) {\n    const res = await helpers.httpRequest({\n      method: 'GET', url: `${base}/crm/v2/Sales_Orders`, qs: { page, per_page: 2 },\n      headers: { Authorization: `Zoho-oauthtoken ${token}`, 'If-Modified-Since': since },\n      json: true, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000,\n    });\n    if (res.statusCode === 200) return res.body;\n    if (res.statusCode === 204) return { data: [], info: { more_records: false } };\n    if (res.statusCode === 429 && attempt < 5) {\n      const wait = 500 * 2 ** (attempt - 1);          // 0.5 s, 1 s, 2 s, 4 s\n      events.push(`page ${page}: 429 rate limited, retry in ${wait} ms`);\n      await sleep(wait);\n      continue;\n    }\n    if (res.statusCode === 401 && !refreshed) { token = await refreshToken(); refreshed = true; continue; }\n    throw new Error(`Zoho CRM page ${page} returned HTTP ${res.statusCode}: ${JSON.stringify(res.body).slice(0, 300)}`);\n  }\n  throw new Error(`Zoho CRM page ${page}: still rate limited after 5 attempts`);\n}\n\nconst records = [];\nlet page = 1;\nfor (;;) {\n  const body = await getPage(page);\n  records.push(...(body.data || []));\n  if (!body.info || !body.info.more_records) break;\n  page += 1;\n  if (page > 50) throw new Error('More than 50 pages: stopping to avoid a runaway loop');\n}\nreturn [{ json: { since, pages: page, count: records.length, events, records, new_token: newToken } }];\n"
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n07",
+      "name": "Anything changed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Anything changed?-c1",
+              "leftValue": "={{ $json.count > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n08",
+      "name": "Map to Kivi orders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// CRM field names -> our order model. Amounts in the CRM are ex GST, like ours.\nconst statusMap = { Delivered: 'fulfilled', Approved: 'paid', Created: 'pending', Cancelled: 'cancelled' };\nconst out = [];\nfor (const r of $json.records) {\n  out.push({ json: { payload: {\n    external_ref: r.id,\n    channel: String(r.Sales_Channel || 'phone').toLowerCase(),\n    status: statusMap[r.Status] || 'pending',\n    order_date: r.Modified_Time,\n    email: r.Email,\n    customer_name: r.Contact_Name && r.Contact_Name.name,\n    crm_contact_id: r.Contact_Name && r.Contact_Name.id,\n    subtotal: r.Sub_Total,\n    lines: (r.Product_Details || []).map((l) => ({\n      sku: l.product && l.product.Product_Code, qty: l.quantity, unit_price: l.list_price })),\n  }, modified_time: r.Modified_Time } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n09",
+      "name": "Upsert order",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_upsert_crm_order($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.payload)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n10",
+      "name": "Summarise sync",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const fetched = $('Fetch changed sales orders').first().json;\nconst mapped = $('Map to Kivi orders').all();\nconst results = $input.all().map((item, i) => ({ ...item.json, external_ref: mapped[i].json.payload.external_ref,\n                                                modified_time: mapped[i].json.modified_time }));\nconst count = (s) => results.filter((r) => r.status === s).length;\n// Move the cursor to the newest record we saw. Rejected records are reported, not retried:\n// fixing them in the CRM changes Modified_Time, which brings them back into the next sync.\nconst newest = results.map((r) => r.modified_time).sort().pop() || fetched.since;\nconst rejected = results.filter((r) => r.status === 'rejected');\nconst warnings = results.filter((r) => r.detail && r.status !== 'rejected');\nreturn [{ json: {\n  new_cursor: newest, pages: fetched.pages, fetched: fetched.count, events: fetched.events,\n  created: count('created'), updated: count('updated'), unchanged: count('unchanged'),\n  rejected: rejected.map((r) => ({ crm_id: r.external_ref, reason: r.detail })),\n  warnings: warnings.map((r) => ({ order: r.order_number, note: r.detail })),\n} }];\n"
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n11",
+      "name": "Nothing new",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        120
+      ],
+      "parameters": {
+        "jsCode": "const f = $json;\nreturn [{ json: { new_cursor: f.since, pages: f.pages, fetched: 0, events: f.events,\n                  created: 0, updated: 0, unchanged: 0, rejected: [], warnings: [] } }];\n"
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n12",
+      "name": "Save cursor and log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH cursor_update AS (\n    UPDATE sync_state SET value = $1, updated_at = now()\n    WHERE key = 'zoho_crm.sales_orders.modified_since'\n    RETURNING value\n), token_update AS (\n    -- If the fetch had to refresh the token, share it: the other workflows read this cache.\n    INSERT INTO sync_state (key, value, updated_at)\n    SELECT 'zoho.access_token', $4, now() WHERE $4 <> ''\n    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()\n    RETURNING key\n)\nINSERT INTO integration_log (workflow, execution_id, step, level, message, payload)\nSELECT '02 Zoho CRM sales order sync', $2, 'sync',\n       CASE WHEN ($3::jsonb->'rejected') <> '[]'::jsonb THEN 'warn' ELSE 'info' END,\n       format('Fetched %s, created %s, updated %s, unchanged %s, rejected %s',\n              $3::jsonb->>'fetched', $3::jsonb->>'created', $3::jsonb->>'updated',\n              $3::jsonb->>'unchanged', jsonb_array_length($3::jsonb->'rejected')),\n       $3::jsonb\nFROM cursor_update\nRETURNING message, payload",
+        "options": {
+          "queryReplacement": "={{ [$json.new_cursor, $execution.id, JSON.stringify($json), $('Fetch changed sales orders').first().json.new_token ? JSON.stringify($('Fetch changed sales orders').first().json.new_token) : ''] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n13",
+      "name": "Any rejected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Any rejected?-c1",
+              "leftValue": "={{ $json.payload.rejected.length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi02crmsync000-n14",
+      "name": "Tell the sales team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'CRM sync skipped ' + $json.payload.rejected.length + ' sales order(s): ' + $json.payload.rejected.map(r => r.crm_id + ' (' + r.reason + ')').join('; ') + '. Fix the product code in Zoho CRM and it will sync next run.' }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi02crmsync000-n15",
+      "name": "Return summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Save cursor and log').first().json }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Read sync cursor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Read sync cursor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read sync cursor": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Fetch changed sales orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch changed sales orders": {
+      "main": [
+        [
+          {
+            "node": "Anything changed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything changed?": {
+      "main": [
+        [
+          {
+            "node": "Map to Kivi orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nothing new",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map to Kivi orders": {
+      "main": [
+        [
+          {
+            "node": "Upsert order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert order": {
+      "main": [
+        [
+          {
+            "node": "Summarise sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarise sync": {
+      "main": [
+        [
+          {
+            "node": "Save cursor and log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nothing new": {
+      "main": [
+        [
+          {
+            "node": "Save cursor and log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save cursor and log": {
+      "main": [
+        [
+          {
+            "node": "Any rejected?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any rejected?": {
+      "main": [
+        [
+          {
+            "node": "Tell the sales team",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell the sales team": {
+      "main": [
+        [
+          {
+            "node": "Return summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

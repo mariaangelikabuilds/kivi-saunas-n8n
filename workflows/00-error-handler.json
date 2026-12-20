@@ -1,0 +1,136 @@
+{
+  "id": "kivi00errorhndlr",
+  "name": "00 Error handler",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi00errorhndlr-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 00 Error handler\nEvery other workflow names this one as its **error workflow**. When any of them fails,\nn8n runs this with the failed execution's details.\n\n1. Builds a short, readable description (workflow, node, error, execution id).\n2. Writes it to `integration_log` with level `error`, so failures are queryable with SQL.\n3. Posts it to the team chat so someone sees it the same day.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi00errorhndlr-n02",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "kivi00errorhndlr-n03",
+      "name": "Describe the failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const e = $json.execution || {};\nconst wf = $json.workflow || {};\nconst err = e.error || {};\nconst message = (err.message || 'Unknown error').slice(0, 500);\nreturn [{ json: {\n  workflow: wf.name || 'unknown workflow',\n  node: e.lastNodeExecuted || err.node?.name || 'unknown node',\n  execution_id: e.id || null,\n  message,\n  text: `:rotating_light: ${wf.name} failed at \"${e.lastNodeExecuted}\" (execution ${e.id}): ${message}`,\n} }];\n"
+      }
+    },
+    {
+      "id": "kivi00errorhndlr-n04",
+      "name": "Log the failure",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, payload)\nVALUES ($1, $2, $3, 'error', $4, $5::jsonb)\nRETURNING id",
+        "options": {
+          "queryReplacement": "={{ [$json.workflow, String($json.execution_id), $json.node, $json.message, JSON.stringify($('On workflow error').first().json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi00errorhndlr-n05",
+      "name": "Alert the team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $('Describe the failure').first().json.text }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Describe the failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe the failure": {
+      "main": [
+        [
+          {
+            "node": "Log the failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the failure": {
+      "main": [
+        [
+          {
+            "node": "Alert the team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

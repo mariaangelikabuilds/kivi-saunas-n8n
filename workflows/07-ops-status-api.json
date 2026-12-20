@@ -1,0 +1,114 @@
+{
+  "id": "kivi07opsstatus0",
+  "name": "07 Ops status API",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi07opsstatus0-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 07 Ops status API  (GET /webhook/ops-status)\nFeeds the status page (http://localhost:8080). One SQL query returns: orders and revenue\nfor today and the last 7 days, open data issues by check, the latest warnings and errors\nfrom `integration_log`, and each workflow's last run.\n\nRead-only and aggregated. In production this would sit behind auth; CORS here only\nallows the local status page.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi07opsstatus0-n02",
+      "name": "Status request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "ops-status",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "http://localhost:8080"
+        }
+      },
+      "webhookId": "5d0c2f4e-07aa-4b7e-9c11-000000000007"
+    },
+    {
+      "id": "kivi07opsstatus0-n03",
+      "name": "Build status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT json_build_object(\n  'generated_at', now(),\n  'orders_today', (SELECT count(*) FROM orders WHERE order_date >= date_trunc('day', now())),\n  'orders_7d', (SELECT count(*) FROM orders WHERE order_date >= now() - interval '7 days' AND status <> 'cancelled'),\n  'revenue_7d', (SELECT coalesce(sum(total), 0) FROM orders WHERE order_date >= now() - interval '7 days' AND status <> 'cancelled'),\n  'open_issues', (SELECT coalesce(json_agg(x ORDER BY x.severity_rank, x.n DESC), '[]') FROM (\n      SELECT check_name, severity, count(*) AS n,\n             CASE severity WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END AS severity_rank\n      FROM dq_issues WHERE resolved_at IS NULL GROUP BY check_name, severity) x),\n  'recent_problems', (SELECT coalesce(json_agg(y), '[]') FROM (\n      SELECT created_at, workflow, step, level, message FROM integration_log\n      WHERE level IN ('warn', 'error') ORDER BY created_at DESC LIMIT 8) y),\n  'workflows', (SELECT coalesce(json_agg(z ORDER BY z.workflow), '[]') FROM (\n      SELECT DISTINCT ON (workflow) workflow, created_at AS last_activity, level, message\n      FROM integration_log ORDER BY workflow, created_at DESC) z)\n) AS status",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi07opsstatus0-n04",
+      "name": "Send status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.status) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Status request": {
+      "main": [
+        [
+          {
+            "node": "Build status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build status": {
+      "main": [
+        [
+          {
+            "node": "Send status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

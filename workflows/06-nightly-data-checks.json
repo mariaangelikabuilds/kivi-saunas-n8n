@@ -1,0 +1,250 @@
+{
+  "id": "kivi06datachecks",
+  "name": "06 Nightly data checks",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi06datachecks-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 06 Nightly data checks  (2:00 every night, or POST /webhook/ops/run/data-checks)\nRuns the 12 SQL checks in `db/checks/data_quality.sql` (order totals vs lines, duplicate\norders and customers, negative stock, stock vs movements, uninvoiced fulfilled orders,\ninvoice vs order totals, invoices on cancelled orders, overpayments, low stock with no PO,\ntickets mentioning unknown orders).\n\n`run_dq_checks()` records findings in `dq_issues`, keeps first/last seen dates, and\nmarks issues **resolved** when they stop appearing. This workflow turns the result into a\nshort morning digest: what's new, what's still open, what got fixed.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi06datachecks-n02",
+      "name": "Every night at 2:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi06datachecks-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/data-checks",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "d96b32c9-c0cb-5464-b1f2-ac35846ad88b"
+    },
+    {
+      "id": "kivi06datachecks-n04",
+      "name": "Run data checks",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM run_dq_checks()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi06datachecks-n05",
+      "name": "Details of new issues",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT check_name, entity_id, severity, detail\nFROM dq_issues\nWHERE resolved_at IS NULL AND first_seen > now() - interval '10 minutes'\nORDER BY CASE severity WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, check_name, entity_id\nLIMIT 30",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi06datachecks-n06",
+      "name": "Write the digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const summary = $('Run data checks').all().map((i) => i.json).filter((r) => r.check_name);\nconst fresh = $input.all().map((i) => i.json).filter((r) => r.check_name);\nconst open = summary.reduce((s, r) => s + Number(r.open_issues), 0);\nconst resolved = summary.reduce((s, r) => s + Number(r.resolved_now), 0);\nconst high = summary.filter((r) => r.severity === 'high').reduce((s, r) => s + Number(r.open_issues), 0);\nconst lines = [\n  `Data checks: ${open} open issue(s) (${high} high), ${fresh.length} new, ${resolved} fixed since last run.`,\n  ...summary.filter((r) => Number(r.open_issues) > 0).map((r) => `- ${r.check_name}: ${r.open_issues} open (${r.severity})`),\n];\nif (fresh.length) lines.push('New:', ...fresh.slice(0, 10).map((r) => `- [${r.severity}] ${r.check_name} ${r.entity_id}: ${r.detail}`));\nreturn [{ json: { text: lines.join('\\n'), open, high, new: fresh.length, resolved, by_check: summary } }];\n"
+      }
+    },
+    {
+      "id": "kivi06datachecks-n07",
+      "name": "Post digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.text }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi06datachecks-n08",
+      "name": "Log run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['06 Nightly data checks', $execution.id, 'dq_run', $('Write the digest').first().json.high > 0 ? 'warn' : 'info', $('Write the digest').first().json.text.split('\\n')[0], null, JSON.stringify({ open: $('Write the digest').first().json.open, new: $('Write the digest').first().json.new, resolved: $('Write the digest').first().json.resolved, by_check: $('Write the digest').first().json.by_check })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every night at 2:00": {
+      "main": [
+        [
+          {
+            "node": "Run data checks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Run data checks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run data checks": {
+      "main": [
+        [
+          {
+            "node": "Details of new issues",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Details of new issues": {
+      "main": [
+        [
+          {
+            "node": "Write the digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write the digest": {
+      "main": [
+        [
+          {
+            "node": "Post digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post digest": {
+      "main": [
+        [
+          {
+            "node": "Log run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

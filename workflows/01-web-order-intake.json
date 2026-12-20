@@ -1,0 +1,449 @@
+{
+  "id": "kivi01orderintke",
+  "name": "01 Web order intake",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi01orderintke-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 01 Web order intake  (POST /webhook/webshop/orders)\nThe web shop calls this when a customer pays. Header auth: `X-Kivi-Webshop-Key`.\n\n1. **Validate**: required fields, whole-number quantities, valid email, and the web shop's\n   total must equal lines + 10% GST (worked out in cents).\n2. **Save**: one database function claims the web shop order id in `webhook_events`\n   and saves customer, order, lines and stock reservation in **one transaction**.\n   A repeat delivery of the same order returns `duplicate` and creates nothing.\n3. **Respond straight away** (201 created / 200 duplicate / 422 rejected).\n4. Only then do the slow part: look the customer up in Zoho CRM and link the contact.\n   If the CRM is slow or down, the order is already safe and the web shop isn't kept waiting.\n\nSteps 2 and 3 are the permanent fix for incident INC-001 (duplicate web orders):\nsee docs/incidents/INC-001-duplicate-web-orders.md",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi01orderintke-n02",
+      "name": "Web shop order",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "webshop/orders",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviWebshopKey01",
+          "name": "Webshop webhook key"
+        }
+      },
+      "webhookId": "5d0c2f4e-01aa-4b7e-9c11-000000000001"
+    },
+    {
+      "id": "kivi01orderintke-n03",
+      "name": "Validate and normalise",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// The web shop sends: { order_id, created_at, customer: {email, name, phone, state},\n//                       lines: [{sku, qty, unit_price}], subtotal, gst, total }  (prices ex GST)\nconst body = $json.body || {};\nconst errors = [];\nconst need = (ok, msg) => { if (!ok) errors.push(msg); };\n\nconst orderId = typeof body.order_id === 'string' ? body.order_id.trim() : '';\nneed(orderId, 'order_id is required');\n\nconst c = body.customer || {};\nconst email = String(c.email || '').trim().toLowerCase();\nneed(/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email), 'customer.email is not a valid email');\nneed(String(c.name || '').trim(), 'customer.name is required');\n\nconst lines = Array.isArray(body.lines) ? body.lines : [];\nneed(lines.length > 0, 'at least one order line is required');\nlines.forEach((l, i) => {\n  need(typeof l.sku === 'string' && l.sku.trim(), `lines[${i}].sku is required`);\n  need(Number.isInteger(l.qty) && l.qty > 0, `lines[${i}].qty must be a positive whole number`);\n  need(Number.isFinite(Number(l.unit_price)) && Number(l.unit_price) >= 0, `lines[${i}].unit_price must be a number`);\n});\n\n// Money in whole cents: 0.1 + 0.2 !== 0.3 in floating point\nconst cents = (v) => Math.round(Number(v) * 100);\nconst subtotal = lines.reduce((s, l) => s + (l.qty || 0) * cents(l.unit_price), 0);\nconst gst = Math.round(subtotal * 0.1);\nif (errors.length === 0 && body.total !== undefined && Math.abs(cents(body.total) - (subtotal + gst)) > 1) {\n  errors.push(`total ${body.total} does not match lines + GST (${((subtotal + gst) / 100).toFixed(2)})`);\n}\n\nreturn [{ json: {\n  valid: errors.length === 0,\n  errors,\n  order: {\n    order_id: orderId,\n    created_at: body.created_at || new Date().toISOString(),\n    customer: { email, name: String(c.name || '').trim(), phone: c.phone || null, state: c.state || null },\n    lines: lines.map((l) => ({ sku: String(l.sku).trim().toUpperCase(), qty: l.qty, unit_price: Number(l.unit_price) })),\n    subtotal: subtotal / 100, gst: gst / 100, total: (subtotal + gst) / 100,\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "kivi01orderintke-n04",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Valid?-c1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi01orderintke-n05",
+      "name": "Save order (one transaction, idempotent)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_ingest_webshop_order($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.order)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi01orderintke-n06",
+      "name": "Respond to web shop",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: $json.status, order_number: $json.order_number, detail: $json.detail }) }}",
+        "options": {
+          "responseCode": "={{ ({ created: 201, duplicate: 200, rejected: 422 })[$json.status] || 500 }}"
+        }
+      }
+    },
+    {
+      "id": "kivi01orderintke-n07",
+      "name": "Log result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['01 Web order intake', $execution.id, 'save_order', $('Save order (one transaction, idempotent)').first().json.status === 'created' ? 'info' : 'warn', `Order ${$('Save order (one transaction, idempotent)').first().json.status}: ${$('Save order (one transaction, idempotent)').first().json.order_number || $('Save order (one transaction, idempotent)').first().json.detail}`, $('Validate and normalise').first().json.order.order_id, JSON.stringify($('Save order (one transaction, idempotent)').first().json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi01orderintke-n08",
+      "name": "New order?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "New order?-c1",
+              "leftValue": "={{ $('Save order (one transaction, idempotent)').first().json.status === 'created' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi01orderintke-n09",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1540,
+        -200
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi01orderintke-n10",
+      "name": "Find contact in Zoho CRM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -200
+      ],
+      "parameters": {
+        "url": "={{ $env.ZOHO_API_URL }}/crm/v2/Contacts/search",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "email",
+              "value": "={{ $('Validate and normalise').first().json.order.customer.email }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Zoho-oauthtoken {{ $json.access_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi01orderintke-n11",
+      "name": "Link CRM contact and log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1980,
+        -200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH linked AS (\n    UPDATE customers SET crm_contact_id = $1\n    WHERE id = $2 AND crm_contact_id IS NULL AND $1 <> ''\n    RETURNING id\n)\nINSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nSELECT '01 Web order intake', $3, 'crm_lookup',\n       CASE WHEN $4 <> '' THEN 'warn' ELSE 'info' END,\n       CASE WHEN $4 <> '' THEN 'CRM lookup failed (order is saved): ' || $4\n            WHEN $1 = '' THEN 'No CRM contact for this email'\n            WHEN EXISTS (SELECT 1 FROM linked) THEN 'Linked CRM contact ' || $1\n            ELSE 'CRM contact already linked' END,\n       $5, NULL\nRETURNING message",
+        "options": {
+          "queryReplacement": "={{ [ ($json.data && $json.data[0] && $json.data[0].id) || '', $('Save order (one transaction, idempotent)').first().json.customer_id, $execution.id, $json.error ? String($json.error.message || $json.error) : '', $('Validate and normalise').first().json.order.order_id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi01orderintke-n12",
+      "name": "Reject invalid order",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        140
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', errors: $json.errors }) }}",
+        "options": {
+          "responseCode": "={{ 422 }}"
+        }
+      }
+    },
+    {
+      "id": "kivi01orderintke-n13",
+      "name": "Log rejection",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['01 Web order intake', $execution.id, 'validate', 'warn', 'Rejected: ' + $('Validate and normalise').first().json.errors.join('; '), $('Validate and normalise').first().json.order.order_id || null, JSON.stringify($('Web shop order').first().json.body)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Web shop order": {
+      "main": [
+        [
+          {
+            "node": "Validate and normalise",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and normalise": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Save order (one transaction, idempotent)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject invalid order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save order (one transaction, idempotent)": {
+      "main": [
+        [
+          {
+            "node": "Respond to web shop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond to web shop": {
+      "main": [
+        [
+          {
+            "node": "Log result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log result": {
+      "main": [
+        [
+          {
+            "node": "New order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New order?": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Find contact in Zoho CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find contact in Zoho CRM": {
+      "main": [
+        [
+          {
+            "node": "Link CRM contact and log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject invalid order": {
+      "main": [
+        [
+          {
+            "node": "Log rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

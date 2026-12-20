@@ -1,0 +1,362 @@
+{
+  "id": "kivi05tickets000",
+  "name": "05 Support ticket intake",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi05tickets000-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 05 Support ticket intake  (POST /webhook/helpdesk/tickets)\nThe help desk sends each new ticket here.\n\n1. **Checks the signature**: HMAC-SHA256 of `timestamp.body` with a shared secret, compared\n   in constant time; requests older than 5 minutes are refused (stops replays).\n2. Finds the order number in the text and sorts the ticket into delivery / warranty /\n   installation / billing / general, with a priority, using simple keyword rules.\n3. Saves it and links the order and customer (`kivi_ingest_ticket`), returning what support\n   needs to answer: order status, invoice status, amount outstanding, other open tickets.\n4. High-priority tickets go to the support chat with that context.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi05tickets000-n02",
+      "name": "Help desk ticket",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "helpdesk/tickets",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "5d0c2f4e-05aa-4b7e-9c11-000000000005"
+    },
+    {
+      "id": "kivi05tickets000-n03",
+      "name": "Verify signature and classify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst h = $json.headers || {};\nconst body = $json.body || {};\n\n// 1. Signature. The help desk signs `${timestamp}.${JSON body}` and sends\n//    X-Helpdesk-Timestamp and X-Helpdesk-Signature: sha256=<hex>.\n//    (n8n has already parsed the body; JSON.stringify gives back the sender's compact JSON.)\nconst ts = Number(h['x-helpdesk-timestamp']);\nconst sent = String(h['x-helpdesk-signature'] || '').replace(/^sha256=/, '');\nconst expected = crypto.createHmac('sha256', $env.HELPDESK_SIGNING_SECRET)\n  .update(`${ts}.${JSON.stringify(body)}`).digest('hex');\nconst fresh = Number.isFinite(ts) && Math.abs(Date.now() / 1000 - ts) < 300;\nconst match = sent.length === expected.length &&\n  crypto.timingSafeEqual(Buffer.from(sent, 'hex'), Buffer.from(expected, 'hex'));\nif (!fresh || !match) {\n  return [{ json: { verified: false, reason: !fresh ? 'timestamp missing or older than 5 minutes' : 'bad signature' } }];\n}\n\n// 2. Classify with plain keyword rules (predictable, explainable, easy to change)\nconst text = `${body.subject || ''} ${body.body || ''}`.toLowerCase();\nconst rules = [\n  ['warranty', /(not working|stopped|broken|crack|error|fault|warranty|smoke|burn)/],\n  ['billing', /(invoice|charged|refund|payment|receipt|tax invoice)/],\n  ['delivery', /(deliver|where is|tracking|freight|arriv|dispatch)/],\n  ['installation', /(install|electric|assembl|wiring|instructions)/],\n];\nconst category = (rules.find(([, re]) => re.test(text)) || ['general'])[0];\nconst urgent = /(smoke|burn|sparks|charged twice|double charged|urgent)/.test(text) ||\n               (category === 'warranty' && /(not working|stopped|error)/.test(text));\nconst orderMatch = text.toUpperCase().match(/KS-\\d{6}/);\n\nreturn [{ json: { verified: true, ticket: {\n  ticket_ref: body.ticket_id, customer_email: String(body.email || '').trim().toLowerCase(),\n  subject: body.subject || '(no subject)', body: body.body || '',\n  category, priority: urgent ? 'high' : 'normal', order_number: orderMatch ? orderMatch[0] : null,\n} } }];\n"
+      }
+    },
+    {
+      "id": "kivi05tickets000-n04",
+      "name": "Signature OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Signature OK?-c1",
+              "leftValue": "={{ $json.verified }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi05tickets000-n05",
+      "name": "Save and match ticket",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_ingest_ticket($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.ticket)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi05tickets000-n06",
+      "name": "Respond to help desk",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ...$json, category: $('Verify signature and classify').first().json.ticket.category, priority: $('Verify signature and classify').first().json.ticket.priority }) }}",
+        "options": {
+          "responseCode": "={{ $json.status === 'created' ? 201 : 200 }}"
+        }
+      }
+    },
+    {
+      "id": "kivi05tickets000-n07",
+      "name": "High priority?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "High priority?-c1",
+              "leftValue": "={{ $('Verify signature and classify').first().json.ticket.priority === 'high' && $('Save and match ticket').first().json.status === 'created' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi05tickets000-n08",
+      "name": "Alert support",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: (() => { const t = $('Verify signature and classify').first().json.ticket; const m = $('Save and match ticket').first().json; return `High priority ${t.category} ticket ${t.ticket_ref} from ${t.customer_email}: \"${t.subject}\". ` + (m.order_number ? `Order ${m.order_number} is ${m.order_status}, invoice ${m.invoice_status || 'none'}, outstanding $${m.amount_outstanding ?? 0}.` : 'No matching order found.') + (Number(m.open_tickets_for_customer) > 1 ? ` Customer has ${m.open_tickets_for_customer} open tickets.` : ''); })() }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi05tickets000-n09",
+      "name": "Log ticket",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['05 Support ticket intake', $execution.id, 'ticket', 'info', `Ticket ${$('Verify signature and classify').first().json.ticket.ticket_ref} ${$('Save and match ticket').first().json.status}: ${$('Verify signature and classify').first().json.ticket.category}/${$('Verify signature and classify').first().json.ticket.priority}, order ${$('Save and match ticket').first().json.order_number || 'not found'}`, $('Verify signature and classify').first().json.ticket.ticket_ref, JSON.stringify($('Save and match ticket').first().json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi05tickets000-n10",
+      "name": "Refuse unsigned request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        140
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'unauthorized', reason: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ 401 }}"
+        }
+      }
+    },
+    {
+      "id": "kivi05tickets000-n11",
+      "name": "Log refused request",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['05 Support ticket intake', $execution.id, 'verify', 'warn', 'Refused help desk request: ' + $('Verify signature and classify').first().json.reason, null, JSON.stringify({ headers: $('Help desk ticket').first().json.headers })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Help desk ticket": {
+      "main": [
+        [
+          {
+            "node": "Verify signature and classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature and classify": {
+      "main": [
+        [
+          {
+            "node": "Signature OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature OK?": {
+      "main": [
+        [
+          {
+            "node": "Save and match ticket",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Refuse unsigned request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save and match ticket": {
+      "main": [
+        [
+          {
+            "node": "Respond to help desk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond to help desk": {
+      "main": [
+        [
+          {
+            "node": "High priority?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "High priority?": {
+      "main": [
+        [
+          {
+            "node": "Alert support",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert support": {
+      "main": [
+        [
+          {
+            "node": "Log ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refuse unsigned request": {
+      "main": [
+        [
+          {
+            "node": "Log refused request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

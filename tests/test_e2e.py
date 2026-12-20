@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""End-to-end tests: drive every workflow through its real webhook and check the database.
+
+Run on a fresh stack:  ./scripts/test.sh   (resets the database, runs setup, then this)
+Needs only Python 3 and Docker (psql runs inside the postgres container).
+"""
+import hashlib
+import hmac
+import json
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+N8N = "http://localhost:5678/webhook"
+MOCK = "http://localhost:8080"
+WEBSHOP_KEY = {"X-Kivi-Webshop-Key": "local-webshop-key"}
+OPS_KEY = {"X-Kivi-Ops-Key": "local-ops-key"}
+HELPDESK_SECRET = b"helpdesk-local-secret"
+
+passed, failed = 0, []
+
+
+def http(method, url, body=None, headers=None, timeout=60, raw=None):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = r.read().decode()
+            return r.status, (json.loads(text) if text.strip().startswith(("{", "[")) else text)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode()
+        try:
+            return e.code, json.loads(text)
+        except ValueError:
+            return e.code, text
+
+
+def sql(query):
+    out = subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "kivi", "-d", "kivi_ops",
+                          "-At", "-F", "|", "-c", query], capture_output=True, text=True, check=True).stdout.strip()
+    return out
+
+
+def check(name, cond, detail=""):
+    global passed
+    if cond:
+        passed += 1
+        print(f"  PASS  {name}")
+    else:
+        failed.append(name)
+        print(f"  FAIL  {name}  {detail}")
+
+
+def run_now(slug):
+    return http("POST", f"{N8N}/ops/run/{slug}", {}, OPS_KEY, timeout=120)
+
+
+def web_order(order_id, lines, email="new.customer@example.com", name="New Customer", total=None):
+    sub = sum(l["qty"] * l["unit_price"] for l in lines)
+    return {"order_id": order_id, "created_at": "2026-12-19T10:15:00+11:00",
+            "customer": {"email": email, "name": name, "state": "NSW"},
+            "lines": lines, "subtotal": sub, "gst": round(sub * 0.1, 2),
+            "total": total if total is not None else round(sub * 1.1, 2)}
+
+
+def signed(body, ts=None):
+    ts = ts or int(time.time())
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    sig = hmac.new(HELPDESK_SECRET, f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+    return raw, {"X-Helpdesk-Timestamp": str(ts), "X-Helpdesk-Signature": f"sha256={sig}"}
+
+
+def wait_for(fn, timeout=10):
+    """Some steps run after the HTTP response (e.g. chat alerts), so poll briefly."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def chat_messages():
+    return http("GET", f"{MOCK}/chat/messages")[1]
+
+
+# ---------------------------------------------------------------------------------
+print("\n06 Nightly data checks (baseline: the seeded mistakes)")
+status, body = run_now("data-checks")
+check("run-now returns 200", status == 200, body)
+found = dict(r.split("|") for r in sql("SELECT check_name, count(*) FROM dq_issues WHERE resolved_at IS NULL GROUP BY 1").splitlines())
+expected = {"duplicate_external_order": 3, "duplicate_customer_email": 3, "order_total_mismatch": 2,
+            "order_without_lines": 1, "negative_stock": 1, "stock_drift": 1, "fulfilled_without_invoice": 2,
+            "invoice_amount_mismatch": 1, "invoice_on_cancelled_order": 1, "invoice_overpaid": 1,
+            "ticket_unknown_order": 1}
+for k, n in expected.items():
+    check(f"finds {n} x {k}", int(found.get(k, 0)) == n, f"got {found.get(k)}")
+check("digest posted to chat", any("Data checks:" in m["text"] for m in chat_messages()))
+
+# ---------------------------------------------------------------------------------
+print("\n01 Web order intake")
+o1 = web_order("WS-91001", [{"sku": "KS-HTR-9KW", "qty": 1, "unit_price": 2290}, {"sku": "KS-THERMO", "qty": 2, "unit_price": 49}],
+               email="  Leo.Hughes@Example.com ", name="Leo Hughes")
+status, body = http("POST", f"{N8N}/webshop/orders", o1, WEBSHOP_KEY)
+check("new order -> 201 created", status == 201 and body.get("status") == "created", (status, body))
+num = body.get("order_number")
+status, body = http("POST", f"{N8N}/webshop/orders", o1, WEBSHOP_KEY)
+check("same order again -> 200 duplicate, same order number", status == 200 and body.get("status") == "duplicate"
+      and body.get("order_number") == num, (status, body))
+check("only one order row for WS-91001", sql("SELECT count(*) FROM orders WHERE external_ref = 'WS-91001'") == "1")
+check("customer email stored normalised", sql(f"SELECT c.email FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.order_number = '{num}'") == "leo.hughes@example.com")
+check("stock reserved in Nowra", int(sql("SELECT reserved FROM stock_levels WHERE sku = 'KS-HTR-9KW' AND warehouse = 'NOWRA'")) >= 1)
+status, body = http("POST", f"{N8N}/webshop/orders", web_order("WS-91002", [{"sku": "KS-THERMO", "qty": 1, "unit_price": 49}], total=60), WEBSHOP_KEY)
+check("wrong total -> 422 with reason", status == 422 and "does not match" in json.dumps(body), (status, body))
+status, body = http("POST", f"{N8N}/webshop/orders", web_order("WS-91003", [{"sku": "KS-THERMO", "qty": 1.5, "unit_price": 49}]), WEBSHOP_KEY)
+check("fractional quantity -> 422", status == 422, (status, body))
+status, body = http("POST", f"{N8N}/webshop/orders", web_order("WS-91004", [{"sku": "KS-NOT-REAL", "qty": 1, "unit_price": 10}]), WEBSHOP_KEY)
+check("unknown SKU -> 422 rejected", status == 422 and body.get("status") == "rejected", (status, body))
+status, _ = http("POST", f"{N8N}/webshop/orders", o1, {"X-Kivi-Webshop-Key": "wrong"})
+check("wrong API key -> 403", status == 403, status)
+time.sleep(2)
+check("CRM contact linked after responding",
+      sql("SELECT crm_contact_id FROM customers WHERE email = 'leo.hughes@example.com'") == "5725767000000400003")
+
+print("\nINC-001 regression: slow CRM + web shop retries must not duplicate orders")
+http("POST", f"{MOCK}/admin/config", {"contactSearchDelayMs": 12000})
+o2 = web_order("WS-91010", [{"sku": "KS-OIL-EUC", "qty": 3, "unit_price": 19}], email="olivia.reid@example.com", name="Olivia Reid")
+t0 = time.time()
+status, body = http("POST", f"{N8N}/webshop/orders", o2, WEBSHOP_KEY, timeout=10)  # the web shop gives up after 10 s
+elapsed = time.time() - t0
+check(f"responds before the web shop's 10 s timeout even with a 12 s CRM ({elapsed:.1f} s)", status == 201 and elapsed < 5, (status, elapsed))
+results = []
+threads = [threading.Thread(target=lambda: results.append(http("POST", f"{N8N}/webshop/orders",
+                                                               web_order("WS-91011", [{"sku": "KS-HEADREST", "qty": 1, "unit_price": 59}]),
+                                                               WEBSHOP_KEY, timeout=30))) for _ in range(3)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+check("3 simultaneous deliveries of one order -> exactly 1 created",
+      sorted(b.get("status") for _, b in results) == ["created", "duplicate", "duplicate"], results)
+check("exactly one order row for WS-91011", sql("SELECT count(*) FROM orders WHERE external_ref = 'WS-91011'") == "1")
+http("POST", f"{MOCK}/admin/config", {"contactSearchDelayMs": 0})
+
+# ---------------------------------------------------------------------------------
+print("\n02 Zoho CRM sales order sync")
+status, body = run_now("crm-sync")
+payload = body.get("payload", {}) if isinstance(body, dict) else {}
+check("run-now returns 200", status == 200, (status, body))
+check("paged through 3 pages (2 per page)", payload.get("pages") == 3, payload)
+check("4 created, 1 rejected (unknown SKU)", payload.get("created") == 4 and len(payload.get("rejected", [])) == 1, payload)
+check("rejected record named in chat", any("CRM sync skipped" in m["text"] and "KS-HTR-OLD-8" in m["text"] for m in chat_messages()))
+check("trade customer created as trade", sql("SELECT customer_type FROM customers WHERE email = 'accounts@harrisspas.example.com.au'") == "trade")
+check("delivered CRM order took stock off", sql("SELECT count(*) FROM stock_movements WHERE ref IN (SELECT order_number FROM orders WHERE external_ref = '5725767000002000101')") == "2")
+status, body = run_now("crm-sync")
+check("second run fetches nothing (cursor moved)", body.get("payload", {}).get("fetched") == 0, body)
+reqs = http("GET", f"{MOCK}/admin/requests")[1]
+check("hit at least one 429 and retried", any("429 rate limited" in e for e in payload.get("events", [])) or
+      len([r for r in reqs if r["path"] == "/crm/v2/Sales_Orders"]) > 3, payload.get("events"))
+
+print("\nToken handling: access token revoked early -> refresh once and carry on")
+http("POST", f"{MOCK}/admin/expire-tokens")
+sql("UPDATE sync_state SET value = '2026-12-14T00:00:00+11:00' WHERE key = 'zoho_crm.sales_orders.modified_since'")
+status, body = run_now("crm-sync")
+p = body.get("payload", {})
+check("refreshed the token after a 401", "token refreshed after 401" in p.get("events", []), p.get("events"))
+check("re-sync is idempotent: 4 unchanged, 0 created", p.get("unchanged") == 4 and p.get("created") == 0, p)
+
+# ---------------------------------------------------------------------------------
+print("\n03 Invoice orders in Zoho Books")
+waiting = int(sql("SELECT count(*) FROM v_orders_to_invoice"))
+status, body = run_now("invoices")
+p = body.get("payload", {})
+check(f"invoiced all {waiting} waiting orders", p.get("created") == waiting and not p.get("failed"), p)
+check("nothing left to invoice", sql("SELECT count(*) FROM v_orders_to_invoice") == "0")
+check("Books totals match ours", not p.get("mismatched"), p.get("mismatched"))
+# simulate a crash after Books created the invoice but before we recorded it
+inv = sql(f"SELECT invoice_number FROM invoices WHERE order_id = (SELECT id FROM orders WHERE order_number = '{num}')")
+sql(f"DELETE FROM invoices WHERE order_id = (SELECT id FROM orders WHERE order_number = '{num}')")
+status, body = run_now("invoices")
+p = body.get("payload", {})
+check("re-run links the existing Books invoice instead of creating a second",
+      p.get("linked") == 1 and p.get("created") == 0, p)
+check("same Books invoice number re-linked", sql(f"SELECT invoice_number FROM invoices WHERE order_id = (SELECT id FROM orders WHERE order_number = '{num}')") == inv)
+
+# ---------------------------------------------------------------------------------
+print("\n04 Low stock to draft purchase orders")
+status, body = run_now("low-stock")
+check("run-now returns 200", status == 200, (status, body))
+drafts = sql("SELECT po_number || ':' || (SELECT string_agg(sku, ',' ORDER BY sku) FROM po_lines WHERE po_id = po.id) FROM purchase_orders po WHERE status = 'draft'")
+check("draft PO created for the low heaters", "KS-HTR-6KW" in drafts and "KS-HTR-9KW" in drafts, drafts)
+check("purchasing told in chat", any("Draft purchase orders ready for review" in m["text"] for m in chat_messages()))
+before = sql("SELECT count(*) FROM purchase_orders")
+run_now("low-stock")
+check("second run creates no duplicate drafts", sql("SELECT count(*) FROM purchase_orders") == before)
+
+# ---------------------------------------------------------------------------------
+print("\n05 Support ticket intake")
+t = {"ticket_id": "HD-9101", "email": "leo.hughes@example.com", "subject": "Heater stopped working",
+     "body": f"Hi, the heater from order {num} stopped working after a week."}
+raw, hdrs = signed(t)
+status, body = http("POST", f"{N8N}/helpdesk/tickets", headers=hdrs, raw=raw)
+check("signed ticket -> 201, matched to the order", status == 201 and body.get("order_number") == num, (status, body))
+check("classified warranty / high", body.get("category") == "warranty" and body.get("priority") == "high", body)
+check("high priority alert in chat with order context",
+      wait_for(lambda: any("HD-9101" in m["text"] and num in m["text"] for m in chat_messages())))
+status, body = http("POST", f"{N8N}/helpdesk/tickets", headers=hdrs, raw=raw)
+check("same ticket again -> duplicate, not saved twice", status == 200 and body.get("status") == "duplicate", (status, body))
+raw2, hdrs2 = signed({**t, "ticket_id": "HD-9102"})
+status, _ = http("POST", f"{N8N}/helpdesk/tickets", headers=hdrs, raw=raw2)  # signature of a different body
+check("tampered body -> 401", status == 401, status)
+raw3, hdrs3 = signed({**t, "ticket_id": "HD-9103"}, ts=int(time.time()) - 3600)
+status, _ = http("POST", f"{N8N}/helpdesk/tickets", headers=hdrs3, raw=raw3)
+check("hour-old timestamp (replay) -> 401", status == 401, status)
+raw4, hdrs4 = signed({"ticket_id": "HD-9104", "email": "someone@example.net", "subject": "Showroom opening hours", "body": "Are you open Sunday?"})
+status, body = http("POST", f"{N8N}/helpdesk/tickets", headers=hdrs4, raw=raw4)
+check("general question -> general / normal, no order", body.get("category") == "general" and body.get("priority") == "normal"
+      and body.get("order_number") is None, body)
+
+# ---------------------------------------------------------------------------------
+print("\n00 Error handler")
+http("POST", f"{MOCK}/admin/config", {"crmOutage": True})
+sql("UPDATE sync_state SET value = '2026-12-14T00:00:00+11:00' WHERE key = 'zoho_crm.sales_orders.modified_since'")
+status, body = run_now("crm-sync")
+check("CRM outage makes the sync fail (not silently succeed)", status >= 500, (status, body))
+time.sleep(4)
+err = sql("SELECT message FROM integration_log WHERE workflow = '02 Zoho CRM sales order sync' AND level = 'error' ORDER BY id DESC LIMIT 1")
+check("failure logged with level error", "503" in err, err)
+check("failure posted to chat", any("02 Zoho CRM sales order sync failed" in m["text"] for m in chat_messages()))
+check("cursor not moved by the failed run", sql("SELECT value FROM sync_state WHERE key = 'zoho_crm.sales_orders.modified_since'") == "2026-12-14T00:00:00+11:00")
+http("POST", f"{MOCK}/admin/config", {"crmOutage": False})
+
+# ---------------------------------------------------------------------------------
+print("\n06 Nightly data checks (after the workflows ran)")
+status, body = run_now("data-checks")
+resolved = sql("SELECT string_agg(entity_id, ',' ORDER BY entity_id) FROM dq_issues WHERE check_name = 'fulfilled_without_invoice' AND resolved_at IS NOT NULL")
+check("the 2 uninvoiced orders now show as resolved", resolved == "KS-100030,KS-100035", resolved)
+check("no new duplicate orders from all of the above", sql("SELECT count(*) FROM dq_issues WHERE check_name = 'duplicate_external_order' AND resolved_at IS NULL") == "3")
+
+print("\n07 Ops status API")
+status, body = http("GET", f"{N8N}/ops-status")
+check("returns status JSON", status == 200 and "open_issues" in body and "workflows" in body, (status, str(body)[:200]))
+status, page = http("GET", f"{MOCK}/")
+check("status page served", status == 200 and "Kivi Saunas" in page)
+
+# ---------------------------------------------------------------------------------
+print("\nSQL reports (db/reports): each one runs and returns rows")
+import glob, os
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for f in sorted(glob.glob(os.path.join(ROOT, "db", "reports", "*.sql"))):
+    with open(f) as fh:
+        res = subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "kivi", "-d", "kivi_ops",
+                              "-v", "ON_ERROR_STOP=1", "-At"], input=fh.read(), capture_output=True, text=True)
+    rows = [l for l in res.stdout.splitlines() if l.strip()]
+    # 05 can be empty once the low-stock workflow has drafted POs for everything that was low.
+    ok = res.returncode == 0 and (rows or os.path.basename(f).startswith("05_"))
+    check(f"{os.path.basename(f)} ({len(rows)} rows)", ok, res.stderr[:300])
+trace = sql("SELECT count(DISTINCT execution_id) FROM integration_log WHERE ref = 'WS-58023'")
+check("incident trace shows two executions for one web order", trace == "2", trace)
+
+print("\nPython anomaly report (analysis/)")
+subprocess.run([os.path.join(ROOT, "scripts", "export_csv.sh")], check=True, capture_output=True)
+res = subprocess.run([sys.executable, os.path.join(ROOT, "analysis", "anomaly_report.py"),
+                      os.path.join(ROOT, "analysis", "data", "order_lines.csv")], capture_output=True, text=True)
+check("report runs", res.returncode == 0, res.stderr[:300])
+typo_lines = sql("SELECT string_agg('line ' || id, ',' ORDER BY id) FROM order_lines WHERE (sku = 'KS-CABIN-2' AND unit_price = 749) OR (sku = 'KS-STONES-20' AND unit_price = 890)").split(",")
+check("both seeded price typos found", all(f"| price_typo | {t} " in res.stdout for t in typo_lines), typo_lines)
+check("the 749 cabin also flagged as below cost", "| below_cost | " + typo_lines[0] + " " in res.stdout)
+with open(os.path.join(ROOT, "analysis", "anomaly_report.md"), "w") as fh:
+    fh.write(res.stdout)
+res = subprocess.run([sys.executable, "-m", "unittest", "-q", os.path.join(ROOT, "analysis", "test_anomaly_report.py")],
+                     capture_output=True, text=True)
+check("anomaly unit tests pass", res.returncode == 0, res.stderr[-300:])
+
+print("\nData fixes (db/fixes)")
+before_stock = sql("SELECT on_hand FROM stock_levels WHERE sku = 'KS-HTR-6KW' AND warehouse = 'NOWRA'")
+res = subprocess.run([os.path.join(ROOT, "scripts", "apply-fixes.sh")], capture_output=True, text=True)
+check("fixes apply cleanly", res.returncode == 0, res.stderr[-400:])
+check("duplicate web orders gone", sql("SELECT count(*) FROM dq_issues WHERE check_name = 'duplicate_external_order' AND resolved_at IS NULL") == "0")
+check("duplicate customers merged", sql("SELECT count(*) FROM dq_issues WHERE check_name = 'duplicate_customer_email' AND resolved_at IS NULL") == "0")
+check("removed rows kept in fix_audit", int(sql("SELECT count(*) FROM fix_audit")) >= 6)
+after_stock = sql("SELECT on_hand FROM stock_levels WHERE sku = 'KS-HTR-6KW' AND warehouse = 'NOWRA'")
+check("stock for the double-counted sale put back", int(after_stock) == int(before_stock) + 1, (before_stock, after_stock))
+check("stock still matches movements (no new drift)", sql("SELECT count(*) FROM dq_issues WHERE check_name = 'stock_drift' AND resolved_at IS NULL") == "1")
+res = subprocess.run([os.path.join(ROOT, "scripts", "apply-fixes.sh")], capture_output=True, text=True)
+check("running the fixes twice is harmless", res.returncode == 0, res.stderr[-400:])
+dup = subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "kivi", "-d", "kivi_ops", "-c",
+                      "INSERT INTO orders (order_number, channel, source_system, external_ref, customer_id, status, order_date, subtotal, gst, total) "
+                      "VALUES ('KS-TEST', 'web', 'webshop', 'WS-58023', 1, 'paid', now(), 1, 0.1, 1.1)"], capture_output=True, text=True)
+check("database now refuses a second copy of a web order", dup.returncode != 0 and "orders_source_external_ref_key" in dup.stderr, dup.stderr[:200])
+status, body = http("POST", f"{N8N}/webshop/orders", web_order("WS-92001", [{"sku": "KS-OIL-EUC", "qty": 1, "unit_price": 19}],
+                    email="  MIA.CAMPBELL@example.com"), WEBSHOP_KEY)
+cust = sql("SELECT c.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.external_ref = 'WS-92001'")
+check("intake still works after the fixes and finds the merged customer", status == 201 and cust == "11", (status, body, cust))
+
+print(f"\n{passed} passed, {len(failed)} failed")
+if failed:
+    print("Failed:\n  - " + "\n  - ".join(failed))
+sys.exit(1 if failed else 0)

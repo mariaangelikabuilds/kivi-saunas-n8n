@@ -1,0 +1,487 @@
+{
+  "id": "kivi03booksinvce",
+  "name": "03 Invoice orders in Zoho Books",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi03booksinvce-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 03 Invoice orders in Zoho Books  (hourly, or POST /webhook/ops/run/invoices)\nFinance wants every paid or fulfilled order invoiced in Zoho Books.\n\n1. Finds orders with no live invoice (`v_orders_to_invoice`).\n2. Creates a Books invoice per order, using our order number as `reference_number`.\n3. Checks each response:\n   - created: compares the Books total with our total (catches GST/rounding differences),\n   - \"already exists\": a previous run created it but didn't record it, so it looks the\n     invoice up by reference and links it instead of making a second one,\n   - anything else: reported as failed and retried next run.\n4. Records all invoices in one set-based SQL insert, logs, and alerts finance about\n   failures and total mismatches.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n02",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/invoices",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "4689c620-5fef-5477-a977-85647cd7e03d"
+    },
+    {
+      "id": "kivi03booksinvce-n04",
+      "name": "Get Zoho token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "kivi90zohotoken0",
+          "mode": "id",
+          "cachedResultName": "90 Zoho access token (sub-workflow)"
+        },
+        "mode": "once",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n05",
+      "name": "Orders needing an invoice",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT order_id, order_number, total, order_date, customer_name, customer_email, line_items\nFROM v_orders_to_invoice\nORDER BY order_id\nLIMIT 25",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi03booksinvce-n06",
+      "name": "Any to invoice?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Any to invoice?-c1",
+              "leftValue": "={{ $json.order_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n07",
+      "name": "Create invoice in Zoho Books",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ZOHO_API_URL }}/books/v3/invoices",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "organization_id",
+              "value": "={{ $env.ZOHO_BOOKS_ORG_ID }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Zoho-oauthtoken {{ $('Get Zoho token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ customer_name: $json.customer_name, reference_number: $json.order_number, date: DateTime.fromISO($json.order_date).setZone('Australia/Sydney').toISODate(), line_items: $json.line_items.map(l => ({ name: l.name, description: l.description, rate: Number(l.rate), quantity: l.quantity })) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "kivi03booksinvce-n08",
+      "name": "Check Books response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// One item per order, in the same order as \"Orders needing an invoice\"\nconst order = $('Orders needing an invoice').item.json;\nconst res = $json;\nconst base = { order_id: order.order_id, order_number: order.order_number, our_total: Number(order.total) };\n\nif (res.statusCode === 201 && res.body && res.body.code === 0) {\n  const inv = res.body.invoice;\n  return { json: { ...base, outcome: 'created', books_invoice_id: inv.invoice_id, invoice_number: inv.invoice_number,\n                   books_total: inv.total, mismatch: Math.abs(inv.total - base.our_total) > 0.01 } };\n}\nif (res.statusCode === 400 && res.body && res.body.code === 1001) {\n  // Already in Books (e.g. last run died after creating it): find it and link it, don't create another\n  const found = await this.helpers.httpRequest({\n    method: 'GET', url: `${$env.ZOHO_API_URL}/books/v3/invoices`, json: true,\n    qs: { organization_id: $env.ZOHO_BOOKS_ORG_ID, reference_number: order.order_number },\n    headers: { Authorization: `Zoho-oauthtoken ${$('Get Zoho token').first().json.access_token}` },\n  });\n  const inv = (found.invoices || [])[0];\n  if (inv) return { json: { ...base, outcome: 'linked_existing', books_invoice_id: inv.invoice_id,\n                            invoice_number: inv.invoice_number, books_total: inv.total,\n                            mismatch: Math.abs(inv.total - base.our_total) > 0.01 } };\n}\nreturn { json: { ...base, outcome: 'failed', error: `HTTP ${res.statusCode}: ${JSON.stringify(res.body).slice(0, 300)}` } };\n",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n09",
+      "name": "Collect results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const results = $input.all().map((i) => i.json);\nreturn [{ json: {\n  results,\n  created: results.filter((r) => r.outcome === 'created').length,\n  linked: results.filter((r) => r.outcome === 'linked_existing').length,\n  failed: results.filter((r) => r.outcome === 'failed'),\n  mismatched: results.filter((r) => r.mismatch),\n} }];\n"
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n10",
+      "name": "Record invoices and log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH r AS (\n    SELECT * FROM jsonb_to_recordset($1::jsonb)\n        AS x(order_id int, outcome text, books_invoice_id text, invoice_number text, books_total numeric)\n), drop_token AS (\n    -- A 401 means the cached access token is no good: drop it so the next run gets a new one.\n    DELETE FROM sync_state WHERE key = 'zoho.access_token'\n      AND EXISTS (SELECT 1 FROM jsonb_array_elements($3::jsonb->'failed') f WHERE f->>'error' LIKE 'HTTP 401%')\n    RETURNING key\n), ins AS (\n    INSERT INTO invoices (order_id, books_invoice_id, invoice_number, total, status)\n    SELECT order_id, books_invoice_id, invoice_number, books_total, 'draft'\n    FROM r WHERE outcome IN ('created', 'linked_existing')\n    RETURNING id\n)\nINSERT INTO integration_log (workflow, execution_id, step, level, message, payload)\nSELECT '03 Invoice orders in Zoho Books', $2, 'record_invoices',\n       CASE WHEN ($3::jsonb->'failed') <> '[]'::jsonb OR ($3::jsonb->'mismatched') <> '[]'::jsonb\n            THEN 'warn' ELSE 'info' END,\n       format('Recorded %s invoice(s): %s created, %s linked to existing, %s failed, %s total mismatch(es)',\n              (SELECT count(*) FROM ins), $3::jsonb->>'created', $3::jsonb->>'linked',\n              jsonb_array_length($3::jsonb->'failed'), jsonb_array_length($3::jsonb->'mismatched')),\n       $3::jsonb\nRETURNING message, payload",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.results), $execution.id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n11",
+      "name": "Anything for finance?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Anything for finance?-c1",
+              "leftValue": "={{ $json.payload.failed.length + $json.payload.mismatched.length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n12",
+      "name": "Tell finance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'Zoho Books invoicing needs a look. Failed: ' + ($json.payload.failed.map(f => f.order_number).join(', ') || 'none') + '. Total differs from our order: ' + ($json.payload.mismatched.map(m => m.order_number + ' (ours ' + m.our_total + ', Books ' + m.books_total + ')').join(', ') || 'none') + '.' }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi03booksinvce-n13",
+      "name": "Log nothing to do",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['03 Invoice orders in Zoho Books', $execution.id, 'find_orders', 'info', 'No orders waiting for an invoice', null, JSON.stringify({})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi03booksinvce-n14",
+      "name": "Return summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Record invoices and log').first().json }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Get Zoho token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Zoho token": {
+      "main": [
+        [
+          {
+            "node": "Orders needing an invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders needing an invoice": {
+      "main": [
+        [
+          {
+            "node": "Any to invoice?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any to invoice?": {
+      "main": [
+        [
+          {
+            "node": "Create invoice in Zoho Books",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log nothing to do",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create invoice in Zoho Books": {
+      "main": [
+        [
+          {
+            "node": "Check Books response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Books response": {
+      "main": [
+        [
+          {
+            "node": "Collect results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect results": {
+      "main": [
+        [
+          {
+            "node": "Record invoices and log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record invoices and log": {
+      "main": [
+        [
+          {
+            "node": "Anything for finance?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything for finance?": {
+      "main": [
+        [
+          {
+            "node": "Tell finance",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell finance": {
+      "main": [
+        [
+          {
+            "node": "Return summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

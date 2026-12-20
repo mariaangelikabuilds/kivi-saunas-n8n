@@ -1,0 +1,279 @@
+{
+  "id": "kivi90zohotoken0",
+  "name": "90 Zoho access token (sub-workflow)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi90zohotoken0-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 90 Zoho access token (sub-workflow)\nZoho APIs use OAuth 2.0: a long-lived **refresh token** is exchanged for a short-lived\n**access token** (about an hour on real Zoho; 2 minutes in this mock).\n\nOther workflows call this one instead of each fetching their own token:\n- returns the cached token from `sync_state` while it has more than 60 s left,\n- otherwise calls the token endpoint, caches the new token and returns it,\n- `force_refresh: true` skips the cache (used after a 401).\n\nSecrets come from environment variables here. In production they belong in an n8n\ncredential or a secret manager, never in the workflow JSON.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n02",
+      "name": "Called by another workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n03",
+      "name": "Start",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Collapse whatever the caller sent into a single item, so the token is fetched once\nreturn [{ json: { force_refresh: $input.first().json.force_refresh === true } }];\n"
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n04",
+      "name": "Read cached token",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        400,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT value FROM sync_state WHERE key = 'zoho.access_token'",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "kivi90zohotoken0-n05",
+      "name": "Still valid?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const force = $('Start').first().json.force_refresh;\nlet cached = null;\ntry { cached = JSON.parse($input.first().json.value || 'null'); } catch (e) { cached = null; }\nconst secondsLeft = cached ? Math.floor((new Date(cached.expires_at) - Date.now()) / 1000) : -1;\nconst valid = !force && cached && secondsLeft > 60;\nreturn [{ json: { valid, access_token: valid ? cached.access_token : null, seconds_left: secondsLeft } }];\n"
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n06",
+      "name": "Use cached token?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Use cached token?-c1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n07",
+      "name": "Refresh access token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1020,
+        120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ZOHO_ACCOUNTS_URL }}/oauth/v2/token",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "refresh_token"
+            },
+            {
+              "name": "client_id",
+              "value": "={{ $env.ZOHO_CLIENT_ID }}"
+            },
+            {
+              "name": "client_secret",
+              "value": "={{ $env.ZOHO_CLIENT_SECRET }}"
+            },
+            {
+              "name": "refresh_token",
+              "value": "={{ $env.ZOHO_REFRESH_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "kivi90zohotoken0-n08",
+      "name": "Cache new token",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1240,
+        120
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO sync_state (key, value, updated_at)\nVALUES ('zoho.access_token', $1, now())\nON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()\nRETURNING (value::jsonb)->>'access_token' AS access_token, 'refreshed' AS source",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({ access_token: $json.access_token, expires_at: new Date(Date.now() + $json.expires_in * 1000).toISOString() })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n09",
+      "name": "Return cached token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1020,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { access_token: $json.access_token, source: 'cache' } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Called by another workflow": {
+      "main": [
+        [
+          {
+            "node": "Start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Read cached token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read cached token": {
+      "main": [
+        [
+          {
+            "node": "Still valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still valid?": {
+      "main": [
+        [
+          {
+            "node": "Use cached token?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use cached token?": {
+      "main": [
+        [
+          {
+            "node": "Return cached token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Refresh access token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh access token": {
+      "main": [
+        [
+          {
+            "node": "Cache new token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

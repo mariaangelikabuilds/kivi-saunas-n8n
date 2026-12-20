@@ -1,0 +1,350 @@
+{
+  "id": "kivi04lowstockpo",
+  "name": "04 Low stock to draft purchase orders",
+  "active": false,
+  "nodes": [
+    {
+      "id": "kivi04lowstockpo-n01",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -260
+      ],
+      "parameters": {
+        "content": "## 04 Low stock to draft purchase orders  (daily 7:00, or POST /webhook/ops/run/low-stock)\nPurchasing used to check stock by hand. This does the sums and leaves **drafts** for a\nperson to review and send; it never orders anything by itself.\n\n1. `v_reorder_suggestions` (SQL with CTEs): stock on hand minus reserved, plus what's\n   already on order, against each product's reorder point. Suggested quantity covers the\n   supplier's lead time at the last 30 days' sales rate, plus the reorder point as safety stock.\n2. Groups suggestions by supplier: one draft PO each.\n3. Creates the drafts (`kivi_create_draft_po`), posts a summary to purchasing, logs.\n\nRunning it twice doesn't double up: draft POs count as \"on order\" in step 1.",
+        "width": 400,
+        "height": 380
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n02",
+      "name": "Every day at 7:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n03",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops/run/low-stock",
+        "responseMode": "lastNode",
+        "options": {},
+        "responseData": "firstEntryJson",
+        "authentication": "headerAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kiviOpsRunKey001",
+          "name": "Ops run-now key"
+        }
+      },
+      "webhookId": "c54553fd-5c85-57b2-bb06-fb629acad6ae"
+    },
+    {
+      "id": "kivi04lowstockpo-n04",
+      "name": "Reorder suggestions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM v_reorder_suggestions ORDER BY supplier, sku",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "kivi04lowstockpo-n05",
+      "name": "Group by supplier",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const rows = $input.all().map((i) => i.json).filter((r) => r.sku);\nconst bySupplier = {};\nfor (const r of rows) {\n  const s = (bySupplier[r.supplier_id] ||= { supplier_id: r.supplier_id, supplier: r.supplier,\n                                             supplier_email: r.supplier_email, lines: [], reasons: [] });\n  s.lines.push({ sku: r.sku, qty: r.suggested_qty, unit_cost: Number(r.unit_cost) });\n  s.reasons.push(`${r.sku}: ${r.available} available, ${r.on_order} on order, selling ${r.sold_per_day}/day` +\n                 (r.days_of_cover !== null ? ` (${r.days_of_cover} days of cover)` : ''));\n}\nconst groups = Object.values(bySupplier);\nif (groups.length === 0) return [{ json: { nothing_to_order: true } }];\nreturn groups.map((g) => ({ json: g }));\n"
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n06",
+      "name": "Anything to order?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Anything to order?-c1",
+              "leftValue": "={{ !$json.nothing_to_order }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n07",
+      "name": "Create draft PO",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM kivi_create_draft_po($1::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n08",
+      "name": "Write purchasing summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const groups = $('Group by supplier').all().map((i) => i.json);\nconst pos = $input.all().map((i, n) => ({ ...i.json, reasons: groups[n].reasons }));\nconst text = 'Draft purchase orders ready for review:\\n' + pos.map((p) =>\n  `- ${p.po_number} for ${p.supplier}: ${p.line_count} line(s), $${Number(p.po_value).toFixed(2)} ex GST\\n    ` +\n  p.reasons.join('\\n    ')).join('\\n');\nreturn [{ json: { text, pos } }];\n"
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n09",
+      "name": "Tell purchasing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHAT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.text }) }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "kivi04lowstockpo-n10",
+      "name": "Log drafts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['04 Low stock to draft purchase orders', $execution.id, 'draft_pos', 'info', 'Created ' + $('Write purchasing summary').first().json.pos.length + ' draft PO(s): ' + $('Write purchasing summary').first().json.pos.map(p => p.po_number).join(', '), null, JSON.stringify($('Write purchasing summary').first().json.pos)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    },
+    {
+      "id": "kivi04lowstockpo-n11",
+      "name": "Log nothing to order",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO integration_log (workflow, execution_id, step, level, message, ref, payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING step, level, message, ref, payload",
+        "options": {
+          "queryReplacement": "={{ ['04 Low stock to draft purchase orders', $execution.id, 'draft_pos', 'info', 'Nothing below reorder point', null, JSON.stringify({})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "kiviPostgresOps1",
+          "name": "Kivi ops database"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every day at 7:00": {
+      "main": [
+        [
+          {
+            "node": "Reorder suggestions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Reorder suggestions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reorder suggestions": {
+      "main": [
+        [
+          {
+            "node": "Group by supplier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group by supplier": {
+      "main": [
+        [
+          {
+            "node": "Anything to order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to order?": {
+      "main": [
+        [
+          {
+            "node": "Create draft PO",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log nothing to order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create draft PO": {
+      "main": [
+        [
+          {
+            "node": "Write purchasing summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write purchasing summary": {
+      "main": [
+        [
+          {
+            "node": "Tell purchasing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell purchasing": {
+      "main": [
+        [
+          {
+            "node": "Log drafts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "kivi00errorhndlr"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
