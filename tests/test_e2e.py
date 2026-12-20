@@ -158,7 +158,13 @@ status, body = run_now("crm-sync")
 check("second run fetches nothing (cursor moved)", body.get("payload", {}).get("fetched") == 0, body)
 reqs = http("GET", f"{MOCK}/admin/requests")[1]
 check("hit at least one 429 and retried", any("429 rate limited" in e for e in payload.get("events", [])) or
-      len([r for r in reqs if r["path"] == "/crm/v2/Sales_Orders"]) > 3, payload.get("events"))
+      len([r for r in reqs if r["path"].startswith("/crm/v8/")]) > 5, payload.get("events"))
+check("line items read per order (CRM list calls leave them out)",
+      any(r["path"] == "/crm/v8/Sales_Orders/5725767000002000102" for r in reqs))
+check("product codes looked up from CRM Products",
+      any(r["path"] == "/crm/v8/Products" and "ids=" in r["query"] for r in reqs))
+check("Harris Spas CRM order saved with both lines",
+      sql("SELECT count(*) FROM order_lines WHERE order_id = (SELECT id FROM orders WHERE external_ref = '5725767000002000102')") == "2")
 
 print("\nToken handling: access token revoked early -> refresh once and carry on")
 http("POST", f"{MOCK}/admin/expire-tokens")
@@ -171,11 +177,15 @@ check("re-sync is idempotent: 4 unchanged, 0 created", p.get("unchanged") == 4 a
 # ---------------------------------------------------------------------------------
 print("\n03 Invoice orders in Zoho Books")
 waiting = int(sql("SELECT count(*) FROM v_orders_to_invoice"))
+waiting_customers = int(sql("SELECT count(DISTINCT customer_email) FROM v_orders_to_invoice"))
 status, body = run_now("invoices")
 p = body.get("payload", {})
 check(f"invoiced all {waiting} waiting orders", p.get("created") == waiting and not p.get("failed"), p)
 check("nothing left to invoice", sql("SELECT count(*) FROM v_orders_to_invoice") == "0")
 check("Books totals match ours", not p.get("mismatched"), p.get("mismatched"))
+zoho = http("GET", f"{MOCK}/admin/zoho")[1]
+check("Books customers found or created (one per customer)",
+      zoho["books"]["contacts"] == waiting_customers, (zoho, waiting_customers))
 # simulate a crash after Books created the invoice but before we recorded it
 inv = sql(f"SELECT invoice_number FROM invoices WHERE order_id = (SELECT id FROM orders WHERE order_number = '{num}')")
 sql(f"DELETE FROM invoices WHERE order_id = (SELECT id FROM orders WHERE order_number = '{num}')")
@@ -294,6 +304,52 @@ status, body = http("POST", f"{N8N}/webshop/orders", web_order("WS-92001", [{"sk
                     email="  MIA.CAMPBELL@example.com"), WEBSHOP_KEY)
 cust = sql("SELECT c.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.external_ref = 'WS-92001'")
 check("intake still works after the fixes and finds the merged customer", status == 201 and cust == "11", (status, body, cust))
+
+# ---------------------------------------------------------------------------------
+print("\nZoho bootstrap script (what you'd run on a real account), from an empty Zoho")
+http("POST", f"{MOCK}/admin/empty-zoho")
+boot = lambda *extra, env=None: subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "zoho_bootstrap.py"), *extra],
+                                               capture_output=True, text=True, cwd=ROOT, env={**os.environ, **(env or {})})
+res = boot("--dry-run")
+check("dry run creates nothing", res.returncode == 0 and "Dry run" in res.stdout and
+      http("GET", f"{MOCK}/admin/zoho")[1]["crm"]["Products"] == 0, res.stdout[-400:])
+res = boot("--yes")
+zoho = http("GET", f"{MOCK}/admin/zoho")[1]
+n_products = int(sql("SELECT count(*) FROM products WHERE active"))
+check("bootstrap creates catalogue + CRM-only products, contacts, sales orders, Books items",
+      res.returncode == 0 and zoho["crm"] == {"Contacts": 3, "Products": n_products + 1, "Sales_Orders": 5}
+      and zoho["books"]["items"] == n_products, (zoho, res.stdout[-400:], res.stderr[-400:]))
+res = boot("--yes")
+check("running it again creates nothing", res.returncode == 0 and "Nothing to create" in res.stdout and
+      http("GET", f"{MOCK}/admin/zoho")[1] == zoho, res.stdout[-400:])
+res = boot("--dry-run", env={"ZOHO_CLIENT_SECRET": "wrong"})
+check("a wrong client secret is reported clearly (Zoho answers 200 + error)",
+      res.returncode == 2 and "invalid_client" in res.stdout, res.stdout[-300:])
+# a CRM product with no Product_Code must be rejected by the sync, not slip through
+tok = http("POST", f"{MOCK}/oauth/v2/token?grant_type=refresh_token&client_id=kivi-local-client"
+                   f"&client_secret=kivi-local-secret&refresh_token=kivi-local-refresh")[1]["access_token"]
+zh = {"Authorization": f"Zoho-oauthtoken {tok}"}
+
+
+def zoho_call(method, path, body=None):
+    for _ in range(5):  # the mock rate-limits every 5th CRM call with a 429
+        status, data = http(method, f"{MOCK}{path}", body, zh)
+        if status != 429:
+            return data
+        time.sleep(1)
+    raise RuntimeError(f"{path} still rate limited")
+
+
+pid = zoho_call("POST", "/crm/v8/Products", {"data": [{"Product_Name": "Mystery item"}]})["data"][0]["details"]["id"]
+cid = zoho_call("GET", "/crm/v8/Contacts/search?email=leo.hughes@example.com")["data"][0]["id"]
+zoho_call("POST", "/crm/v8/Sales_Orders", {"data": [{"Subject": "SO no product code", "Status": "Approved",
+     "Contact_Name": {"id": cid}, "Ordered_Items": [{"Product_Name": {"id": pid}, "Quantity": 1, "List_Price": 10}]}]})
+sql("""UPDATE sync_state SET value = to_char((now() AT TIME ZONE 'UTC') - interval '1 minute', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+       WHERE key = 'zoho_crm.sales_orders.modified_since'""")
+status, body = run_now("crm-sync")
+rej = body.get("payload", {}).get("rejected", []) if isinstance(body, dict) else []
+check("order with a code-less CRM product is rejected and named",
+      any("product with no code" in r.get("reason", "") for r in rej), body)
 
 print(f"\n{passed} passed, {len(failed)} failed")
 if failed:

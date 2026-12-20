@@ -13,7 +13,7 @@
         -260
       ],
       "parameters": {
-        "content": "## 90 Zoho access token (sub-workflow)\nZoho APIs use OAuth 2.0: a long-lived **refresh token** is exchanged for a short-lived\n**access token** (about an hour on real Zoho; 2 minutes in this mock).\n\nOther workflows call this one instead of each fetching their own token:\n- returns the cached token from `sync_state` while it has more than 60 s left,\n- otherwise calls the token endpoint, caches the new token and returns it,\n- `force_refresh: true` skips the cache (used after a 401).\n\nSecrets come from environment variables here. In production they belong in an n8n\ncredential or a secret manager, never in the workflow JSON.",
+        "content": "## 90 Zoho access token (sub-workflow)\nZoho APIs use OAuth 2.0: a long-lived **refresh token** is exchanged for a short-lived\n**access token** (about an hour on real Zoho; 2 minutes in this mock).\n\nOther workflows call this one instead of each fetching their own token:\n- returns the cached token from `sync_state` while it has more than 60 s left,\n- otherwise calls the token endpoint, caches the new token and returns it,\n- `force_refresh: true` skips the cache (used after a 401),\n- fails loudly if Zoho answers the refresh with an `error` instead of a token (real Zoho\n  does that with HTTP 200, so a status check alone would miss it).\n\nSecrets come from environment variables here. In production they belong in an n8n\ncredential or a secret manager, never in the workflow JSON.",
         "width": 400,
         "height": 380
       }
@@ -155,11 +155,24 @@
     },
     {
       "id": "kivi90zohotoken0-n08",
+      "name": "Check token response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        240
+      ],
+      "parameters": {
+        "jsCode": "// Zoho Accounts answers a bad client id, secret or refresh token with HTTP 200 and an\n// \"error\" field, not an error status. Without this check we'd cache \"undefined\" as a token.\nif (!$json.access_token) {\n  throw new Error(`Zoho token refresh failed: ${$json.error || JSON.stringify($json).slice(0, 200)}. ` +\n                  'Check ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REFRESH_TOKEN and ZOHO_ACCOUNTS_URL (data centre).');\n}\nreturn [{ json: $json }];\n"
+      }
+    },
+    {
+      "id": "kivi90zohotoken0-n09",
       "name": "Cache new token",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
       "position": [
-        1240,
+        1460,
         120
       ],
       "parameters": {
@@ -177,7 +190,7 @@
       }
     },
     {
-      "id": "kivi90zohotoken0-n09",
+      "id": "kivi90zohotoken0-n10",
       "name": "Return cached token",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -254,6 +267,17 @@
       ]
     },
     "Refresh access token": {
+      "main": [
+        [
+          {
+            "node": "Check token response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check token response": {
       "main": [
         [
           {

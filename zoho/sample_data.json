@@ -1,0 +1,23 @@
+{
+  "_about": "Sample Zoho CRM records for the Kivi Saunas demo. The mock API starts with these, and scripts/zoho_bootstrap.py creates them in a real Zoho CRM account. Products come from the Kivi catalogue in Postgres; crm_only_products exist in the CRM but not in our catalogue (the sync must report them, not crash).",
+  "contacts": [
+    {"First_Name": "Olivia", "Last_Name": "Reid", "Email": "olivia.reid@example.com", "Phone": "0412 555 101"},
+    {"First_Name": "Harris Spas", "Last_Name": "Pty Ltd", "Email": "accounts@harrisspas.example.com.au", "Phone": "02 5550 1100"},
+    {"First_Name": "Leo", "Last_Name": "Hughes", "Email": "leo.hughes@example.com", "Phone": "0433 555 303"}
+  ],
+  "crm_only_products": [
+    {"Product_Code": "KS-HTR-OLD-8", "Product_Name": "Electric sauna heater 8 kW (discontinued)", "Unit_Price": 1590}
+  ],
+  "sales_orders": [
+    {"Subject": "SO Olivia Reid barrel sauna", "Sales_Channel": "Showroom", "Status": "Delivered", "contact_email": "olivia.reid@example.com",
+     "lines": [["KS-BARREL-4", 1, 11990], ["KS-STONES-20", 2, 89]], "mock_modified": "2026-12-15T10:20:00+11:00"},
+    {"Subject": "SO Harris Spas heaters", "Sales_Channel": "Trade", "Status": "Approved", "contact_email": "accounts@harrisspas.example.com.au",
+     "lines": [["KS-HTR-9KW", 4, 1946.50], ["KS-CTRL-PRO", 4, 671.50]], "mock_modified": "2026-12-15T14:05:00+11:00"},
+    {"Subject": "SO Leo Hughes infrared", "Sales_Channel": "Phone", "Status": "Approved", "contact_email": "leo.hughes@example.com",
+     "lines": [["KS-INFRA-1", 1, 3490]], "mock_modified": "2026-12-16T09:40:00+11:00"},
+    {"Subject": "SO Olivia Reid old model heater", "Sales_Channel": "Phone", "Status": "Approved", "contact_email": "olivia.reid@example.com",
+     "lines": [["KS-HTR-OLD-8", 1, 1590]], "mock_modified": "2026-12-16T11:15:00+11:00"},
+    {"Subject": "SO Harris Spas stones and lights", "Sales_Channel": "Trade", "Status": "Approved", "contact_email": "accounts@harrisspas.example.com.au",
+     "lines": [["KS-STONES-20", 20, 75.65], ["KS-LIGHT-LED", 6, 126.65]], "mock_modified": "2026-12-17T08:30:00+11:00"}
+  ]
+}

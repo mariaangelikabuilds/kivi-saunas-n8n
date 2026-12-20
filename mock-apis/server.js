@@ -1,11 +1,13 @@
 // MOCK APIs for the Kivi Saunas demo. NOT real Zoho.
 //
-// This small server imitates the parts of Zoho CRM, Zoho Books and a chat webhook that the
-// n8n workflows call, so the whole project runs offline with no accounts or API keys.
-// Request and response shapes follow Zoho's public API docs where practical (OAuth refresh
-// token flow, "Zoho-oauthtoken" auth header, CRM v2 record envelopes, Books v3 invoices),
-// but field coverage and error codes are simplified. Swapping to real Zoho means changing
-// base URLs and credentials, and re-testing against the real responses.
+// This small server imitates the parts of Zoho CRM (API v8), Zoho Books (API v3) and a chat
+// webhook that the n8n workflows and scripts/zoho_bootstrap.py call, so the whole project runs
+// offline with no accounts or API keys. Paths, envelopes and field names follow Zoho's public
+// API docs: the OAuth refresh-token grant, the "Zoho-oauthtoken" header, CRM list calls that
+// require `fields` and leave out line items, line items (Ordered_Items) only on the single-record
+// call, Books invoices that need a customer_id and item_ids. Error codes and edge cases are
+// simplified. The same workflows run against a real Zoho account by changing base URLs and
+// credentials (see docs/zoho-setup.md).
 //
 // It also serves the HTML status page at / (see public/).
 // No dependencies: plain Node.js http module.
@@ -21,6 +23,7 @@ const CLIENT_ID = process.env.ZOHO_CLIENT_ID || 'kivi-local-client';
 const CLIENT_SECRET = process.env.ZOHO_CLIENT_SECRET || 'kivi-local-secret';
 const REFRESH_TOKEN = process.env.ZOHO_REFRESH_TOKEN || 'kivi-local-refresh';
 const BOOKS_ORG_ID = process.env.ZOHO_BOOKS_ORG_ID || '700000001';
+const SAMPLE = JSON.parse(fs.readFileSync(process.env.SAMPLE_DATA || path.join(__dirname, '..', 'zoho', 'sample_data.json'), 'utf8'));
 
 const config = {
   tokenTtlSeconds: Number(process.env.TOKEN_TTL_SECONDS || 120),
@@ -29,48 +32,79 @@ const config = {
   crmOutage: false,         // set via /admin/config to make CRM reads fail with 503
 };
 
+const round2 = (n) => Math.round(n * 100) / 100;
+let idSeq = 0;
+const newId = (prefix) => `${prefix}${String(++idSeq).padStart(6, '0')}`;
+
 // ---------------- in-memory state ----------------
 let state;
-function resetState() {
-  state = {
+function emptyState() {
+  return {
     tokens: new Map(),         // access_token -> expiry epoch ms
     crmReads: 0,
     requests: [],              // last 500 requests, for tests and debugging
     chat: [],                  // messages posted to the chat webhook
-    invoices: new Map(),       // invoice_id -> invoice
+    crm: { Contacts: [], Products: [], Sales_Orders: [] },
+    books: {
+      taxes: [{ tax_id: '700000000000001', tax_name: 'GST', tax_percentage: 10, tax_type: 'tax' }],
+      contacts: [], items: [], invoices: [],
+    },
     nextInvoice: 1,
-    contacts: [
-      { id: '5725767000000400001', Email: 'olivia.reid@example.com', Full_Name: 'Olivia Reid', Phone: '0412 555 101' },
-      { id: '5725767000000400002', Email: 'accounts@harrisspas.example.com.au', Full_Name: 'Harris Spas Pty Ltd', Phone: '02 5550 1100' },
-      { id: '5725767000000400003', Email: 'leo.hughes@example.com', Full_Name: 'Leo Hughes', Phone: '0433 555 303' },
-    ],
-    salesOrders: [
-      so('5725767000002000101', 'SO Olivia Reid barrel sauna', 'Showroom', 'Delivered', 0, [['KS-BARREL-4', 1, 11990], ['KS-STONES-20', 2, 89]], '2026-12-15T10:20:00+11:00'),
-      so('5725767000002000102', 'SO Harris Spas heaters', 'Trade', 'Approved', 1, [['KS-HTR-9KW', 4, 1946.50], ['KS-CTRL-PRO', 4, 671.50]], '2026-12-15T14:05:00+11:00'),
-      so('5725767000002000103', 'SO Leo Hughes infrared', 'Phone', 'Approved', 2, [['KS-INFRA-1', 1, 3490]], '2026-12-16T09:40:00+11:00'),
-      // references a product code that doesn't exist in our catalogue: the sync must report it, not crash
-      so('5725767000002000104', 'SO Olivia Reid old model heater', 'Phone', 'Approved', 0, [['KS-HTR-OLD-8', 1, 1590]], '2026-12-16T11:15:00+11:00'),
-      so('5725767000002000105', 'SO Harris Spas stones and lights', 'Trade', 'Approved', 1, [['KS-STONES-20', 20, 75.65], ['KS-LIGHT-LED', 6, 126.65]], '2026-12-17T08:30:00+11:00'),
-    ],
   };
 }
 
-function so(id, subject, channel, status, contactIdx, items, modified) {
-  // Product_Details mirrors the CRM line-item subform; amounts are ex GST
-  const lines = items.map(([code, qty, price]) => ({
-    product: { Product_Code: code, name: code },
-    quantity: qty,
-    list_price: price,
-    total: Math.round(qty * price * 100) / 100,
-  }));
-  const sub = Math.round(lines.reduce((s, l) => s + l.total, 0) * 100) / 100;
-  const tax = Math.round(sub * 10) / 100;
-  return {
-    id, Subject: subject, Sales_Channel: channel, Status: status,
-    Contact_Index: contactIdx, Product_Details: lines,
-    Sub_Total: sub, Tax: tax, Grand_Total: Math.round((sub + tax) * 100) / 100,
-    Modified_Time: modified,
+// Start with the sample CRM records (fixed ids, so tests can refer to them). Books starts with
+// no items or customers: scripts/zoho_bootstrap.py creates the items from the Kivi catalogue,
+// exactly as it would in a real Books organisation, and workflow 03 creates customers.
+function resetState() {
+  state = emptyState();
+  const crm = state.crm;
+  SAMPLE.contacts.forEach((c, i) => crm.Contacts.push({
+    id: `57257670000004000${String(i + 1).padStart(2, '0')}`, ...c,
+    Full_Name: `${c.First_Name} ${c.Last_Name}`.trim(), Modified_Time: '2026-12-01T09:00:00+11:00' }));
+  const productId = (code, name, price) => {
+    let p = crm.Products.find((x) => x.Product_Code === code);
+    if (!p) {
+      p = { id: `57257670000003000${String(crm.Products.length + 1).padStart(2, '0')}`, Product_Code: code,
+            Product_Name: name || code, Unit_Price: price, Product_Active: true, Modified_Time: '2026-12-01T09:00:00+11:00' };
+      crm.Products.push(p);
+    }
+    return p;
   };
+  SAMPLE.crm_only_products.forEach((p) => productId(p.Product_Code, p.Product_Name, p.Unit_Price));
+  SAMPLE.sales_orders.forEach((s, i) => {
+    const contact = crm.Contacts.find((c) => c.Email === s.contact_email);
+    crm.Sales_Orders.push(salesOrder(`57257670000020001${String(i + 1).padStart(2, '0')}`, {
+      Subject: s.Subject, Sales_Channel: s.Sales_Channel, Status: s.Status,
+      Contact_Name: { id: contact.id },
+      Ordered_Items: s.lines.map(([code, qty, price]) => ({ Product_Name: { id: productId(code, code, price).id }, Quantity: qty, List_Price: price })),
+    }, s.mock_modified));
+  });
+}
+
+// Build a Sales Order the way CRM stores it: line totals, Sub_Total, Tax, Grand_Total (ex GST lines)
+function salesOrder(id, rec, modified) {
+  const items = (rec.Ordered_Items || []).map((l, n) => {
+    const p = state.crm.Products.find((x) => x.id === (l.Product_Name && l.Product_Name.id));
+    const total = round2(Number(l.Quantity) * Number(l.List_Price));
+    return { id: `${id}${n + 1}`, Product_Name: p ? { name: p.Product_Name, id: p.id } : null,
+             Quantity: Number(l.Quantity), List_Price: Number(l.List_Price), Total: total, Discount: 0,
+             Total_After_Discount: total, Net_Total: total };
+  });
+  const sub = round2(items.reduce((s, l) => s + l.Total, 0));
+  const tax = round2(sub * 0.1);
+  return { id, Subject: rec.Subject, Sales_Channel: rec.Sales_Channel || null, Status: rec.Status || 'Created',
+           Contact_Name: rec.Contact_Name || null, Ordered_Items: items,
+           Sub_Total: sub, Tax: tax, Grand_Total: round2(sub + tax), Modified_Time: modified || nowSydney() };
+}
+
+function nowSydney() {
+  // ISO time with the Sydney offset, like CRM returns for an Australian org
+  const d = new Date();
+  const parts = new Intl.DateTimeFormat('en-AU', { timeZone: 'Australia/Sydney', timeZoneName: 'longOffset' }).formatToParts(d);
+  const off = (parts.find((x) => x.type === 'timeZoneName').value.replace('GMT', '') || '+00:00');
+  const local = new Date(d.getTime() + (off.startsWith('-') ? -1 : 1) * (Number(off.slice(1, 3)) * 60 + Number(off.slice(4, 6))) * 60000);
+  return local.toISOString().slice(0, 19) + off;
 }
 resetState();
 
@@ -127,7 +161,83 @@ function rateLimited(res) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const round2 = (n) => Math.round(n * 100) / 100;
+
+// CRM list/get calls return only the fields asked for (plus id). List calls never include
+// subform line items; the single-record call returns them.
+function pick(rec, fields) {
+  const out = { id: rec.id };
+  for (const f of fields) if (f in rec && f !== 'Ordered_Items') out[f] = rec[f];
+  return out;
+}
+function withLookupNames(rec) {
+  // CRM lookups come back as { name, id }
+  if (rec.Contact_Name && rec.Contact_Name.id) {
+    const c = state.crm.Contacts.find((x) => x.id === rec.Contact_Name.id);
+    return { ...rec, Contact_Name: c ? { name: c.Full_Name, id: c.id } : rec.Contact_Name };
+  }
+  return rec;
+}
+const crmNoData = (res) => { res.writeHead(204); res.end(); };  // CRM answers 204 when nothing matches
+const missingFields = (res) => send(res, 400, { code: 'REQUIRED_PARAM_MISSING', details: { param: 'fields' },
+                                                message: 'One of the expected parameter is missing', status: 'error' });
+
+// criteria=(Field:equals:value) or ((A:equals:x)and(B:equals:y)), equals only
+function matchCriteria(rec, criteria) {
+  const conds = [...criteria.matchAll(/\(([A-Za-z_]+):equals:([^()]*)\)/g)];
+  return conds.length > 0 && conds.every(([, f, v]) => String(rec[f] ?? '').toLowerCase() === decodeURIComponent(v).toLowerCase());
+}
+
+function crmInsert(module, body, res) {
+  const rows = Array.isArray(body.data) ? body.data : [];
+  if (!rows.length) return send(res, 400, { code: 'INVALID_DATA', message: 'body must have a data array', status: 'error' });
+  const data = rows.map((r) => {
+    if (module === 'Products' && !r.Product_Name) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: 'Product_Name' }, message: 'required field not found', status: 'error' };
+    if (module === 'Contacts' && !r.Last_Name) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: 'Last_Name' }, message: 'required field not found', status: 'error' };
+    if (module === 'Sales_Orders' && (!r.Subject || !(r.Ordered_Items || []).length)) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: !r.Subject ? 'Subject' : 'Ordered_Items' }, message: 'required field not found', status: 'error' };
+    const id = newId('57257670009');
+    const mod = nowSydney();
+    let rec;
+    if (module === 'Sales_Orders') rec = salesOrder(id, r, mod);
+    else rec = { id, ...r, Modified_Time: mod, ...(module === 'Contacts' ? { Full_Name: `${r.First_Name || ''} ${r.Last_Name}`.trim() } : {}) };
+    state.crm[module].push(rec);
+    return { code: 'SUCCESS', details: { id, Modified_Time: mod, Created_Time: mod }, message: 'record added', status: 'success' };
+  });
+  const status = data.every((d) => d.status === 'success') ? 201 : (data.some((d) => d.status === 'success') ? 207 : 400);
+  return send(res, status, { data });
+}
+
+function crmRead(module, url, res, req) {
+  if (!requireToken(req, res) || rateLimited(res)) return;
+  if (config.crmOutage) return send(res, 503, { code: 'SERVICE_UNAVAILABLE', message: 'CRM is temporarily unavailable' });
+  const fields = (url.searchParams.get('fields') || '').split(',').filter(Boolean);
+  if (!fields.length) return missingFields(res);
+  let list = state.crm[module];
+  const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean);
+  if (ids.length) list = list.filter((r) => ids.includes(r.id));
+  const since = req.headers['if-modified-since'] ? new Date(req.headers['if-modified-since']) : null;
+  if (since) list = list.filter((r) => new Date(r.Modified_Time) > since);
+  list = [...list].sort((x, y) => new Date(x.Modified_Time) - new Date(y.Modified_Time));
+  if (!list.length) return crmNoData(res);
+  const page = Number(url.searchParams.get('page') || 1);
+  const perPage = Math.min(Number(url.searchParams.get('per_page') || 200), 200);
+  const slice = list.slice((page - 1) * perPage, page * perPage).map((r) => pick(withLookupNames(r), fields));
+  return send(res, 200, { data: slice, info: { page, per_page: perPage, count: slice.length, more_records: page * perPage < list.length } });
+}
+
+function booksAuth(req, res, url) {
+  if (!requireToken(req, res)) return false;
+  if (url.searchParams.get('organization_id') !== BOOKS_ORG_ID) {
+    send(res, 400, { code: 6041, message: 'Organization id is invalid or missing' });
+    return false;
+  }
+  return true;
+}
+function booksPage(list, url, key) {
+  const page = Number(url.searchParams.get('page') || 1);
+  const perPage = Math.min(Number(url.searchParams.get('per_page') || 200), 200);
+  return { code: 0, message: 'success', [key]: list.slice((page - 1) * perPage, page * perPage),
+           page_context: { page, per_page: perPage, has_more_page: page * perPage < list.length } };
+}
 
 // ---------------- routes ----------------
 async function handle(req, res) {
@@ -137,77 +247,122 @@ async function handle(req, res) {
   state.requests.push({ at: new Date().toISOString(), method: req.method, path: p, query: url.search });
   if (state.requests.length > 500) state.requests.shift();
 
-  // --- Zoho Accounts: refresh-token grant ---
+  // --- Zoho Accounts: refresh-token and authorization-code grants ---
+  // Like real Zoho, a bad client or token comes back as HTTP 200 with an "error" field.
   if (req.method === 'POST' && p === '/oauth/v2/token') {
     const params = { ...Object.fromEntries(url.searchParams), ...body };
-    if (params.grant_type !== 'refresh_token') return send(res, 400, { error: 'unsupported_grant_type' });
-    if (params.client_id !== CLIENT_ID || params.client_secret !== CLIENT_SECRET) return send(res, 400, { error: 'invalid_client' });
-    if (params.refresh_token !== REFRESH_TOKEN) return send(res, 400, { error: 'invalid_code' });
+    if (!['refresh_token', 'authorization_code'].includes(params.grant_type)) return send(res, 200, { error: 'unsupported_grant_type' });
+    if (params.client_id !== CLIENT_ID || params.client_secret !== CLIENT_SECRET) return send(res, 200, { error: 'invalid_client' });
+    if (params.grant_type === 'refresh_token' && params.refresh_token !== REFRESH_TOKEN) return send(res, 200, { error: 'invalid_code' });
+    if (params.grant_type === 'authorization_code' && params.code !== 'kivi-local-grant-code') return send(res, 200, { error: 'invalid_code' });
     const token = '1000.' + crypto.randomBytes(16).toString('hex');
     state.tokens.set(token, Date.now() + config.tokenTtlSeconds * 1000);
-    return send(res, 200, { access_token: token, api_domain: `http://${req.headers.host}`, token_type: 'Bearer', expires_in: config.tokenTtlSeconds });
+    const out = { access_token: token, api_domain: `http://${req.headers.host}`, token_type: 'Bearer', expires_in: config.tokenTtlSeconds };
+    if (params.grant_type === 'authorization_code') out.refresh_token = REFRESH_TOKEN;
+    return send(res, 200, out);
   }
 
-  // --- Zoho CRM ---
-  if (p === '/crm/v2/Sales_Orders' && req.method === 'GET') {
+  // --- Zoho CRM v8 ---
+  let m;
+  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders)\/search$/)) && req.method === 'GET') {
+    if (!requireToken(req, res) || rateLimited(res)) return;
+    if (m[1] === 'Contacts' && config.contactSearchDelayMs) await sleep(config.contactSearchDelayMs);
+    const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+    const criteria = url.searchParams.get('criteria') || '';
+    const found = state.crm[m[1]].filter((r) => (email ? String(r.Email || '').toLowerCase() === email : matchCriteria(r, criteria)));
+    if (!found.length) return crmNoData(res);
+    return send(res, 200, { data: found.map((r) => { const { Ordered_Items, ...rest } = withLookupNames(r); return rest; }),
+                            info: { count: found.length, more_records: false } });
+  }
+  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders)\/(\d+)$/)) && req.method === 'GET') {
     if (!requireToken(req, res) || rateLimited(res)) return;
     if (config.crmOutage) return send(res, 503, { code: 'SERVICE_UNAVAILABLE', message: 'CRM is temporarily unavailable' });
-    const since = req.headers['if-modified-since'] ? new Date(req.headers['if-modified-since']) : new Date(0);
-    const page = Number(url.searchParams.get('page') || 1);
-    const perPage = Number(url.searchParams.get('per_page') || 200);
-    const all = state.salesOrders
-      .filter((s) => new Date(s.Modified_Time) > since)
-      .sort((a, b) => new Date(a.Modified_Time) - new Date(b.Modified_Time))
-      .map(({ Contact_Index, ...rest }) => {
-        const c = state.contacts[Contact_Index];
-        return { ...rest, Contact_Name: { name: c.Full_Name, id: c.id }, Email: c.Email };
-      });
-    if (all.length === 0) { res.writeHead(204); return res.end(); } // CRM returns 204 when nothing matches
-    const slice = all.slice((page - 1) * perPage, page * perPage);
-    return send(res, 200, { data: slice, info: { page, per_page: perPage, count: slice.length, more_records: page * perPage < all.length } });
+    const rec = state.crm[m[1]].find((r) => r.id === m[2]);
+    if (!rec) return crmNoData(res);
+    return send(res, 200, { data: [withLookupNames(rec)] });
   }
-
-  if (p === '/crm/v2/Contacts/search' && req.method === 'GET') {
-    if (!requireToken(req, res) || rateLimited(res)) return;
-    if (config.contactSearchDelayMs) await sleep(config.contactSearchDelayMs);
-    const email = (url.searchParams.get('email') || '').trim().toLowerCase();
-    const found = state.contacts.filter((c) => c.Email.toLowerCase() === email);
-    if (!found.length) { res.writeHead(204); return res.end(); }
-    return send(res, 200, { data: found, info: { count: found.length, more_records: false } });
+  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders)$/))) {
+    if (req.method === 'GET') return crmRead(m[1], url, res, req);
+    if (req.method === 'POST') {
+      if (!requireToken(req, res)) return;
+      return crmInsert(m[1], body, res);
+    }
   }
-
-  // --- Zoho Books ---
-  if (p === '/books/v3/invoices') {
+  if (p === '/crm/v8/settings/fields' && req.method === 'GET') {
     if (!requireToken(req, res)) return;
-    if (url.searchParams.get('organization_id') !== BOOKS_ORG_ID) return send(res, 400, { code: 6041, message: 'Organization id is invalid or missing' });
+    if (url.searchParams.get('module') !== 'Sales_Orders') return send(res, 200, { fields: [] });
+    return send(res, 200, { fields: ['Subject', 'Status', 'Contact_Name', 'Ordered_Items', 'Sub_Total', 'Grand_Total', 'Sales_Channel']
+      .map((f) => ({ api_name: f, custom_field: f === 'Sales_Channel' })) });
+  }
+
+  // --- Zoho Books v3 ---
+  if (p === '/books/v3/settings/taxes' && req.method === 'GET') {
+    if (!booksAuth(req, res, url)) return;
+    return send(res, 200, { code: 0, message: 'success', taxes: state.books.taxes });
+  }
+  if (p === '/books/v3/items') {
+    if (!booksAuth(req, res, url)) return;
+    if (req.method === 'GET') return send(res, 200, booksPage(state.books.items, url, 'items'));
+    if (req.method === 'POST') {
+      if (!body.name || body.rate === undefined) return send(res, 400, { code: 4, message: 'name and rate are required' });
+      if (state.books.items.some((i) => i.name === body.name)) return send(res, 400, { code: 1001, message: `Item "${body.name}" already exists.` });
+      const item = { item_id: newId('46449000010'), name: body.name, sku: body.sku || '', rate: Number(body.rate),
+                     description: body.description || '', tax_id: body.tax_id || '', product_type: body.product_type || 'goods', status: 'active' };
+      state.books.items.push(item);
+      return send(res, 201, { code: 0, message: 'The item has been added.', item });
+    }
+  }
+  if (p === '/books/v3/contacts') {
+    if (!booksAuth(req, res, url)) return;
     if (req.method === 'GET') {
+      const email = (url.searchParams.get('email') || '').toLowerCase();
+      const list = state.books.contacts.filter((c) => !email || c.email.toLowerCase() === email);
+      return send(res, 200, booksPage(list, url, 'contacts'));
+    }
+    if (req.method === 'POST') {
+      if (!body.contact_name) return send(res, 400, { code: 4, message: 'contact_name is required' });
+      if (state.books.contacts.some((c) => c.contact_name === body.contact_name)) {
+        return send(res, 400, { code: 3062, message: `The contact name "${body.contact_name}" already exists.` });
+      }
+      const person = (body.contact_persons || [])[0] || {};
+      const contact = { contact_id: newId('46449000020'), contact_name: body.contact_name, contact_type: body.contact_type || 'customer',
+                        email: person.email || '', status: 'active' };
+      state.books.contacts.push(contact);
+      return send(res, 201, { code: 0, message: 'The contact has been added.', contact });
+    }
+  }
+  if (p === '/books/v3/invoices') {
+    if (!booksAuth(req, res, url)) return;
+    if (req.method === 'GET') {
+      // Real Books filters by reference_number; it does NOT stop two invoices sharing one
       const ref = url.searchParams.get('reference_number');
-      const list = [...state.invoices.values()].filter((i) => !ref || i.reference_number === ref);
-      return send(res, 200, { code: 0, message: 'success', invoices: list });
+      return send(res, 200, booksPage(state.books.invoices.filter((i) => !ref || i.reference_number === ref), url, 'invoices'));
     }
     if (req.method === 'POST') {
       if (body.__invalid) return send(res, 400, { code: 2, message: 'Invalid JSON' });
-      const items = body.line_items || [];
-      if (!body.customer_name || !body.reference_number || !items.length) {
-        return send(res, 400, { code: 4, message: 'customer_name, reference_number and line_items are required' });
+      const lines = body.line_items || [];
+      const customer = state.books.contacts.find((c) => c.contact_id === body.customer_id);
+      if (!customer) return send(res, 400, { code: 4, message: 'Invalid value passed for customer_id' });
+      if (!lines.length) return send(res, 400, { code: 4, message: 'line_items is required' });
+      let sub = 0, tax = 0;
+      const items = [];
+      for (const l of lines) {
+        const item = state.books.items.find((i) => i.item_id === l.item_id);
+        if (!item) return send(res, 400, { code: 1002, message: `Item does not exist: ${l.item_id}` });
+        const rate = l.rate !== undefined ? Number(l.rate) : item.rate;
+        const amount = round2(rate * Number(l.quantity));
+        const t = state.books.taxes.find((x) => x.tax_id === (l.tax_id || item.tax_id));
+        sub = round2(sub + amount);
+        tax = round2(tax + (t ? round2(amount * t.tax_percentage / 100) : 0));
+        items.push({ line_item_id: newId('4644900003'), item_id: item.item_id, name: item.name, sku: item.sku, rate, quantity: Number(l.quantity), item_total: amount });
       }
-      if ([...state.invoices.values()].some((i) => i.reference_number === body.reference_number)) {
-        return send(res, 400, { code: 1001, message: `An invoice with reference ${body.reference_number} already exists` });
-      }
-      const subTotal = round2(items.reduce((s, l) => s + Number(l.rate) * Number(l.quantity), 0));
-      const tax = round2(subTotal * 0.1);
       const n = state.nextInvoice++;
       const invoice = {
-        invoice_id: String(4644900001000000 + n),
-        invoice_number: `BK-INV-${String(n).padStart(5, '0')}`,
-        reference_number: body.reference_number,
-        customer_name: body.customer_name,
-        date: body.date,
-        line_items: items,
-        sub_total: subTotal, tax_total: tax, total: round2(subTotal + tax),
-        status: 'draft',
+        invoice_id: newId('46449000040'), invoice_number: `INV-${String(n).padStart(6, '0')}`,
+        reference_number: body.reference_number || '', customer_id: customer.contact_id, customer_name: customer.contact_name,
+        date: body.date, line_items: items, sub_total: sub, tax_total: tax, total: round2(sub + tax), balance: round2(sub + tax), status: 'draft',
       };
-      state.invoices.set(invoice.invoice_id, invoice);
+      state.books.invoices.push(invoice);
       return send(res, 201, { code: 0, message: 'The invoice has been created.', invoice });
     }
   }
@@ -226,6 +381,16 @@ async function handle(req, res) {
     resetState();
     Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false });
     return send(res, 200, { ok: true });
+  }
+  // Empty CRM and Books, to test scripts/zoho_bootstrap.py from scratch
+  if (p === '/admin/empty-zoho' && req.method === 'POST') {
+    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat };
+    state = { ...emptyState(), ...keep };
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/admin/zoho' && req.method === 'GET') {
+    return send(res, 200, { crm: Object.fromEntries(Object.entries(state.crm).map(([k, v]) => [k, v.length])),
+                            books: { contacts: state.books.contacts.length, items: state.books.items.length, invoices: state.books.invoices.length } });
   }
   if (p === '/admin/requests' && req.method === 'GET') return send(res, 200, state.requests);
   if (p === '/admin/expire-tokens' && req.method === 'POST') { state.tokens.clear(); return send(res, 200, { ok: true }); }

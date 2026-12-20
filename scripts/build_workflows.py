@@ -207,7 +207,9 @@ Zoho APIs use OAuth 2.0: a long-lived **refresh token** is exchanged for a short
 Other workflows call this one instead of each fetching their own token:
 - returns the cached token from `sync_state` while it has more than 60 s left,
 - otherwise calls the token endpoint, caches the new token and returns it,
-- `force_refresh: true` skips the cache (used after a 401).
+- `force_refresh: true` skips the cache (used after a 401),
+- fails loudly if Zoho answers the refresh with an `error` instead of a token (real Zoho
+  does that with HTTP 200, so a status check alone would miss it).
 
 Secrets come from environment variables here. In production they belong in an n8n
 credential or a secret manager, never in the workflow JSON.
@@ -237,19 +239,28 @@ h = w.add("Refresh access token", "n8n-nodes-base.httpRequest", 4.2, {
         {"name": "client_secret", "value": "={{ $env.ZOHO_CLIENT_SECRET }}"},
         {"name": "refresh_token", "value": "={{ $env.ZOHO_REFRESH_TOKEN }}"}]},
     "options": {}}, [1020, 120], retryOnFail=True, maxTries=3, waitBetweenTries=2000)
+okt = code(w, "Check token response", """
+    // Zoho Accounts answers a bad client id, secret or refresh token with HTTP 200 and an
+    // "error" field, not an error status. Without this check we'd cache "undefined" as a token.
+    if (!$json.access_token) {
+      throw new Error(`Zoho token refresh failed: ${$json.error || JSON.stringify($json).slice(0, 200)}. ` +
+                      'Check ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REFRESH_TOKEN and ZOHO_ACCOUNTS_URL (data centre).');
+    }
+    return [{ json: $json }];
+""", [1240, 240])
 sv = sql(w, "Cache new token", """
     INSERT INTO sync_state (key, value, updated_at)
     VALUES ('zoho.access_token', $1, now())
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
     RETURNING (value::jsonb)->>'access_token' AS access_token, 'refreshed' AS source
-""", [1240, 120], "[JSON.stringify({ access_token: $json.access_token, expires_at: new Date(Date.now() + $json.expires_in * 1000).toISOString() })]")
+""", [1460, 120], "[JSON.stringify({ access_token: $json.access_token, expires_at: new Date(Date.now() + $json.expires_in * 1000).toISOString() })]")
 ret = code(w, "Return cached token", """
     return [{ json: { access_token: $json.access_token, source: 'cache' } }];
 """, [1020, -100])
 w.chain(t, s, r, ck, i)
 w.link(i, ret, 0)
 w.link(i, h, 1)
-w.chain(h, sv)
+w.chain(h, okt, sv)
 workflows.append(w)
 
 # =====================================================================================
@@ -330,7 +341,7 @@ lg = log(w, "Log result", "save_order",
 new = iff(w, "New order?", "$('Save order (one transaction, idempotent)').first().json.status === 'created'", [1320, -100])
 tok = get_token(w, "Get Zoho token", [1540, -200])
 crm = w.add("Find contact in Zoho CRM", "n8n-nodes-base.httpRequest", 4.2, {
-    "url": "={{ $env.ZOHO_API_URL }}/crm/v2/Contacts/search",
+    "url": "={{ $env.ZOHO_API_URL }}/crm/v8/Contacts/search",
     "sendQuery": True, "queryParameters": {"parameters": [
         {"name": "email", "value": "={{ $('Validate and normalise').first().json.order.customer.email }}"}]},
     "sendHeaders": True, "headerParameters": {"parameters": [
@@ -377,8 +388,10 @@ Showroom, phone and trade sales are entered in Zoho CRM as Sales Orders. This co
 and changed ones into the operations database.
 
 1. Reads the last sync time (`sync_state`) and gets an access token (sub-workflow 90).
-2. **Fetches page by page** (`If-Modified-Since`), retrying 429 rate-limit responses with
-   back-off, and refreshing the token once on a 401.
+2. **Fetches page by page** from CRM API v8 (`If-Modified-Since`), then reads each order for its
+   line items (`Ordered_Items`, which list calls leave out) and looks up contact emails and
+   product codes. Every call retries 429 rate limits with back-off and refreshes the token
+   once on a 401.
 3. Maps CRM fields to our order model (status, channel, lines, ex-GST amounts).
 4. Upserts each order with `kivi_upsert_crm_order()`: created / updated / unchanged /
    rejected (unknown SKU).
@@ -392,15 +405,19 @@ cur = sql(w, "Read sync cursor", """
 """, [220, 0], executeOnce=True)
 tok = get_token(w, "Get Zoho token", [440, 0])
 fetch = code(w, "Fetch changed sales orders", """
-    // Pages through /crm/v2/Sales_Orders. Handles: 204 (nothing changed), 429 (rate limit:
-    // wait and retry with back-off), 401 (token expired early: refresh once and retry).
-    const base = $env.ZOHO_API_URL;
+    // Zoho CRM API v8. The list call only returns header fields (it never includes line items),
+    // so this: 1) pages through changed Sales Orders, 2) reads each one for its Ordered_Items,
+    // 3) reads the contacts (for email) and products (for Product_Code) those orders point to.
+    // Every call handles 204 (no data), 429 (rate limit: back off and retry) and 401 (token
+    // expired early: refresh once, retry, and share the new token).
+    const base = `${$env.ZOHO_API_URL}/crm/v8`;
     const since = $('Read sync cursor').first().json.modified_since;
     let token = $json.access_token;
     const helpers = this.helpers;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const events = [];
     let newToken = null;
+    let calls = 0;
 
     async function refreshToken() {
       const res = await helpers.httpRequest({
@@ -408,6 +425,7 @@ fetch = code(w, "Fetch changed sales orders", """
         qs: { grant_type: 'refresh_token', client_id: $env.ZOHO_CLIENT_ID,
               client_secret: $env.ZOHO_CLIENT_SECRET, refresh_token: $env.ZOHO_REFRESH_TOKEN },
       });
+      if (!res.access_token) throw new Error(`Zoho token refresh failed: ${res.error || 'no access_token'}`);
       events.push('token refreshed after 401');
       // Hand the new token back so the cache is updated for the other workflows too.
       newToken = { access_token: res.access_token,
@@ -415,56 +433,89 @@ fetch = code(w, "Fetch changed sales orders", """
       return res.access_token;
     }
 
-    async function getPage(page) {
+    async function zget(path, qs = {}, headers = {}) {
       let refreshed = false;
       for (let attempt = 1; attempt <= 5; attempt++) {
+        calls += 1;
         const res = await helpers.httpRequest({
-          method: 'GET', url: `${base}/crm/v2/Sales_Orders`, qs: { page, per_page: 2 },
-          headers: { Authorization: `Zoho-oauthtoken ${token}`, 'If-Modified-Since': since },
+          method: 'GET', url: `${base}${path}`, qs,
+          headers: { Authorization: `Zoho-oauthtoken ${token}`, ...headers },
           json: true, returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000,
         });
         if (res.statusCode === 200) return res.body;
         if (res.statusCode === 204) return { data: [], info: { more_records: false } };
         if (res.statusCode === 429 && attempt < 5) {
           const wait = 500 * 2 ** (attempt - 1);          // 0.5 s, 1 s, 2 s, 4 s
-          events.push(`page ${page}: 429 rate limited, retry in ${wait} ms`);
+          events.push(`${path}: 429 rate limited, retry in ${wait} ms`);
           await sleep(wait);
           continue;
         }
         if (res.statusCode === 401 && !refreshed) { token = await refreshToken(); refreshed = true; continue; }
-        throw new Error(`Zoho CRM page ${page} returned HTTP ${res.statusCode}: ${JSON.stringify(res.body).slice(0, 300)}`);
+        throw new Error(`Zoho CRM GET ${path} returned HTTP ${res.statusCode}: ${JSON.stringify(res.body).slice(0, 300)}`);
       }
-      throw new Error(`Zoho CRM page ${page}: still rate limited after 5 attempts`);
+      throw new Error(`Zoho CRM GET ${path}: still rate limited after 5 attempts`);
     }
 
-    const records = [];
+    // 1) changed Sales Orders, page by page (per_page is small here so the demo shows paging;
+    //    use 200 in production)
+    const headersList = [];
     let page = 1;
     for (;;) {
-      const body = await getPage(page);
-      records.push(...(body.data || []));
+      const body = await zget('/Sales_Orders',
+        { fields: 'Subject,Status,Contact_Name,Sales_Channel,Sub_Total,Grand_Total,Modified_Time', page, per_page: 2 },
+        { 'If-Modified-Since': since });
+      headersList.push(...(body.data || []));
       if (!body.info || !body.info.more_records) break;
       page += 1;
       if (page > 50) throw new Error('More than 50 pages: stopping to avoid a runaway loop');
     }
-    return [{ json: { since, pages: page, count: records.length, events, records, new_token: newToken } }];
+
+    // 2) each order's line items (only the single-record call returns the subform)
+    const records = [];
+    for (const h of headersList) {
+      const full = (await zget(`/Sales_Orders/${h.id}`)).data || [];
+      records.push(full[0] || h);
+    }
+
+    // 3) contact emails and product codes, 100 ids per call
+    async function byIds(module, ids, fields) {
+      const out = {};
+      const unique = [...new Set(ids.filter(Boolean))];
+      for (let i = 0; i < unique.length; i += 100) {
+        const body = await zget(`/${module}`, { ids: unique.slice(i, i + 100).join(','), fields });
+        for (const r of body.data || []) out[r.id] = r;
+      }
+      return out;
+    }
+    const contacts = await byIds('Contacts', records.map((r) => r.Contact_Name && r.Contact_Name.id), 'Email,Full_Name');
+    const products = await byIds('Products',
+      records.flatMap((r) => (r.Ordered_Items || []).map((l) => l.Product_Name && l.Product_Name.id)), 'Product_Code,Product_Name');
+
+    return [{ json: { since, pages: page, count: records.length, api_calls: calls, events, records,
+                      contacts, products, new_token: newToken } }];
 """, [660, 0])
 anything = iff(w, "Anything changed?", "$json.count > 0", [880, 0])
 mp = code(w, "Map to Kivi orders", """
-    // CRM field names -> our order model. Amounts in the CRM are ex GST, like ours.
+    // CRM records -> our order model. Amounts in the CRM are ex GST, like ours.
+    // Sales_Channel is a custom picklist (see docs/zoho-setup.md); without it we assume phone.
     const statusMap = { Delivered: 'fulfilled', Approved: 'paid', Created: 'pending', Cancelled: 'cancelled' };
+    const { contacts, products } = $json;
     const out = [];
     for (const r of $json.records) {
+      const contact = (r.Contact_Name && contacts[r.Contact_Name.id]) || {};
       out.push({ json: { payload: {
         external_ref: r.id,
         channel: String(r.Sales_Channel || 'phone').toLowerCase(),
         status: statusMap[r.Status] || 'pending',
         order_date: r.Modified_Time,
-        email: r.Email,
-        customer_name: r.Contact_Name && r.Contact_Name.name,
+        email: contact.Email,
+        customer_name: (r.Contact_Name && r.Contact_Name.name) || contact.Full_Name,
         crm_contact_id: r.Contact_Name && r.Contact_Name.id,
         subtotal: r.Sub_Total,
-        lines: (r.Product_Details || []).map((l) => ({
-          sku: l.product && l.product.Product_Code, qty: l.quantity, unit_price: l.list_price })),
+        lines: (r.Ordered_Items || []).map((l) => {
+          const product = (l.Product_Name && products[l.Product_Name.id]) || {};
+          return { sku: product.Product_Code || null, qty: l.Quantity, unit_price: l.List_Price };
+        }),
       }, modified_time: r.Modified_Time } });
     }
     return out;
@@ -543,13 +594,14 @@ w = WF("kivi03booksinvce", "03 Invoice orders in Zoho Books", """
 Finance wants every paid or fulfilled order invoiced in Zoho Books.
 
 1. Finds orders with no live invoice (`v_orders_to_invoice`).
-2. Creates a Books invoice per order, using our order number as `reference_number`.
-3. Checks each response:
-   - created: compares the Books total with our total (catches GST/rounding differences),
-   - "already exists": a previous run created it but didn't record it, so it looks the
-     invoice up by reference and links it instead of making a second one,
-   - anything else: reported as failed and retried next run.
-4. Records all invoices in one set-based SQL insert, logs, and alerts finance about
+2. For each order (Zoho Books API v3):
+   - looks for an invoice that already has our order number as `reference_number`. Books
+     doesn't stop duplicate references, so this is our guard: a run that died after Books
+     created the invoice gets it linked next time, not invoiced twice,
+   - finds the customer by email or creates them, and maps each SKU to its Books item,
+   - creates the invoice and compares the Books total with ours (catches GST/rounding),
+   - anything else is reported as failed and retried next run.
+3. Records all invoices in one set-based SQL insert, logs, and alerts finance about
    failures and total mismatches.
 """)
 sch = schedule(w, "Every hour", {"field": "hours", "hoursInterval": 1}, [0, -100])
@@ -562,42 +614,91 @@ q = sql(w, "Orders needing an invoice", """
     LIMIT 25
 """, [440, 0], alwaysOutputData=True)
 anyo = iff(w, "Any to invoice?", "$json.order_id", [660, 0], op="notEmpty")
-post = w.add("Create invoice in Zoho Books", "n8n-nodes-base.httpRequest", 4.2, {
-    "method": "POST", "url": "={{ $env.ZOHO_API_URL }}/books/v3/invoices",
-    "sendQuery": True, "queryParameters": {"parameters": [{"name": "organization_id", "value": "={{ $env.ZOHO_BOOKS_ORG_ID }}"}]},
-    "sendHeaders": True, "headerParameters": {"parameters": [
-        {"name": "Authorization", "value": "=Zoho-oauthtoken {{ $('Get Zoho token').first().json.access_token }}"}]},
-    "sendBody": True, "specifyBody": "json",
-    "jsonBody": "={{ JSON.stringify({ customer_name: $json.customer_name, reference_number: $json.order_number, "
-                "date: DateTime.fromISO($json.order_date).setZone('Australia/Sydney').toISODate(), "
-                "line_items: $json.line_items.map(l => ({ name: l.name, description: l.description, rate: Number(l.rate), quantity: l.quantity })) }) }}",
-    "options": {"response": {"response": {"fullResponse": True, "neverError": True}}, "timeout": 15000}},
-    [880, -100], retryOnFail=True, maxTries=3, waitBetweenTries=2000)
-chk = code(w, "Check Books response", """
-    // One item per order, in the same order as "Orders needing an invoice"
-    const order = $('Orders needing an invoice').item.json;
-    const res = $json;
-    const base = { order_id: order.order_id, order_number: order.order_number, our_total: Number(order.total) };
+post = code(w, "Create invoices in Zoho Books", """
+    // Zoho Books API v3. An invoice needs a Books customer_id and an item_id per line, so for
+    // each order this:
+    //   1. looks for an invoice already carrying our order number as reference_number. Books
+    //      does NOT stop two invoices sharing a reference, so this check is our idempotency:
+    //      if a previous run created it but died before recording it, we link it, not re-create it.
+    //   2. finds the customer by email, or creates them,
+    //   3. maps each SKU to the Books item (items are loaded once, by SKU),
+    //   4. creates the invoice and compares the Books total with ours (catches GST/rounding).
+    // One order failing doesn't stop the others; failures are reported and retried next run.
+    const helpers = this.helpers;
+    const token = $('Get Zoho token').first().json.access_token;
+    const org = $env.ZOHO_BOOKS_ORG_ID;
+    const base = `${$env.ZOHO_API_URL}/books/v3`;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    if (res.statusCode === 201 && res.body && res.body.code === 0) {
-      const inv = res.body.invoice;
-      return { json: { ...base, outcome: 'created', books_invoice_id: inv.invoice_id, invoice_number: inv.invoice_number,
-                       books_total: inv.total, mismatch: Math.abs(inv.total - base.our_total) > 0.01 } };
+    async function books(method, path, { qs = {}, body } = {}) {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const res = await helpers.httpRequest({
+          method, url: `${base}${path}`, qs: { organization_id: org, ...qs }, body, json: true,
+          headers: { Authorization: `Zoho-oauthtoken ${token}` },
+          returnFullResponse: true, ignoreHttpStatusErrors: true, timeout: 15000,
+        });
+        if (res.statusCode === 429 && attempt < 4) { await sleep(1000 * attempt); continue; }
+        if (res.statusCode >= 200 && res.statusCode < 300 && res.body && res.body.code === 0) return res.body;
+        const err = new Error(`HTTP ${res.statusCode}: ${JSON.stringify(res.body).slice(0, 300)}`);
+        err.status = res.statusCode;
+        throw err;
+      }
     }
-    if (res.statusCode === 400 && res.body && res.body.code === 1001) {
-      // Already in Books (e.g. last run died after creating it): find it and link it, don't create another
-      const found = await this.helpers.httpRequest({
-        method: 'GET', url: `${$env.ZOHO_API_URL}/books/v3/invoices`, json: true,
-        qs: { organization_id: $env.ZOHO_BOOKS_ORG_ID, reference_number: order.order_number },
-        headers: { Authorization: `Zoho-oauthtoken ${$('Get Zoho token').first().json.access_token}` },
-      });
-      const inv = (found.invoices || [])[0];
-      if (inv) return { json: { ...base, outcome: 'linked_existing', books_invoice_id: inv.invoice_id,
-                                invoice_number: inv.invoice_number, books_total: inv.total,
-                                mismatch: Math.abs(inv.total - base.our_total) > 0.01 } };
+
+    const orders = $input.all().map((i) => i.json);
+    const results = [];
+    let itemsBySku = null;
+    try {
+      itemsBySku = {};
+      for (let page = 1; page <= 20; page++) {
+        const body = await books('GET', '/items', { qs: { page, per_page: 200 } });
+        for (const it of body.items || []) if (it.sku) itemsBySku[it.sku] = it;
+        if (!body.page_context || !body.page_context.has_more_page) break;
+      }
+    } catch (e) {
+      // Can't read items (bad token, org id...): report every order as failed with the reason
+      return orders.map((o) => ({ json: { order_id: o.order_id, order_number: o.order_number,
+        our_total: Number(o.total), outcome: 'failed', error: e.message } }));
     }
-    return { json: { ...base, outcome: 'failed', error: `HTTP ${res.statusCode}: ${JSON.stringify(res.body).slice(0, 300)}` } };
-""", [1100, -100], each=True)
+
+    const customerIds = {};
+    for (const o of orders) {
+      const base = { order_id: o.order_id, order_number: o.order_number, our_total: Number(o.total) };
+      try {
+        const existing = (await books('GET', '/invoices', { qs: { reference_number: o.order_number } })).invoices || [];
+        if (existing.length) {
+          const inv = existing[0];
+          results.push({ ...base, outcome: 'linked_existing', books_invoice_id: inv.invoice_id, invoice_number: inv.invoice_number,
+                         books_total: inv.total, mismatch: Math.abs(inv.total - base.our_total) > 0.01 });
+          continue;
+        }
+        const missing = o.line_items.filter((l) => !itemsBySku[l.name]).map((l) => l.name);
+        if (missing.length) throw new Error(`No Zoho Books item with SKU ${missing.join(', ')} (run scripts/zoho_bootstrap.py or add it in Books)`);
+
+        const email = o.customer_email;
+        if (!customerIds[email]) {
+          const found = (await books('GET', '/contacts', { qs: { email } })).contacts || [];
+          customerIds[email] = found.length ? found[0].contact_id : (await books('POST', '/contacts', { body: {
+            contact_name: `${o.customer_name} (${email})`, contact_type: 'customer',
+            contact_persons: [{ first_name: o.customer_name, email, is_primary_contact: true }] } })).contact.contact_id;
+        }
+
+        const created = await books('POST', '/invoices', { body: {
+          customer_id: customerIds[email],
+          reference_number: o.order_number,
+          date: DateTime.fromISO(o.order_date).setZone('Australia/Sydney').toISODate(),
+          line_items: o.line_items.map((l) => ({ item_id: itemsBySku[l.name].item_id, description: l.description,
+                                                 rate: Number(l.rate), quantity: l.quantity })),
+        } });
+        const inv = created.invoice;
+        results.push({ ...base, outcome: 'created', books_invoice_id: inv.invoice_id, invoice_number: inv.invoice_number,
+                       books_total: inv.total, mismatch: Math.abs(inv.total - base.our_total) > 0.01 });
+      } catch (e) {
+        results.push({ ...base, outcome: 'failed', error: e.message });
+      }
+    }
+    return results.map((r) => ({ json: r }));
+""", [880, -100])
 agg = code(w, "Collect results", """
     const results = $input.all().map((i) => i.json);
     return [{ json: {
@@ -644,7 +745,7 @@ w.chain(tok, q, anyo)
 w.link(anyo, post, 0)
 w.link(anyo, nothing, 1)
 ret = code(w, "Return summary", "return [{ json: $('Record invoices and log').first().json }];", [2200, -100])
-w.chain(post, chk, agg, rec, probs)
+w.chain(post, agg, rec, probs)
 w.link(probs, fin, 0)
 w.link(probs, ret, 1)
 w.link(fin, ret)

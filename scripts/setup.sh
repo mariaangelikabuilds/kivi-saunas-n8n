@@ -3,8 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "==> Starting Postgres, mock APIs and n8n"
-docker compose up -d
+# KIVI_ENV_FILE=.env.zoho points the workflows at a real Zoho account (scripts/use-real-zoho.sh)
+compose() { docker compose ${KIVI_ENV_FILE:+--env-file "$KIVI_ENV_FILE"} "$@"; }
+
+echo "==> Starting Postgres, mock APIs and n8n${KIVI_ENV_FILE:+ (Zoho settings from $KIVI_ENV_FILE)}"
+compose up -d
 
 echo "==> Waiting for n8n"
 for i in $(seq 1 90); do
@@ -33,6 +36,10 @@ for i in $(seq 1 30); do
   [ "$code" = "200" ] && break
   sleep 2
 done
+if [ -z "${KIVI_ENV_FILE:-}" ]; then
+  echo "==> Loading the catalogue into the mock Zoho Books (same script you'd run on a real account)"
+  python3 scripts/zoho_bootstrap.py --yes | sed 's/^/    /'
+fi
 echo "Ready."
 echo "  n8n editor:   http://localhost:5678  (create the owner account on first visit)"
 echo "  status page:  http://localhost:8080"

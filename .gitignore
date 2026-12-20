@@ -1,3 +1,5 @@
 analysis/data/
 __pycache__/
 *.pyc
+.env.zoho
+.env

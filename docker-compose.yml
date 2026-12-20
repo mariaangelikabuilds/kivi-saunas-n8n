@@ -1,6 +1,7 @@
 # Kivi Saunas ops automation: local demo stack
 # postgres  = the operations database (orders, stock, purchasing, finance, support)
 # mock-apis = a MOCK of Zoho CRM / Zoho Books / a chat webhook, plus the status page
+#             (switch to real Zoho with .env.zoho: see docs/zoho-setup.md)
 # n8n       = the automation engine running the workflows in ./workflows
 services:
   postgres:
@@ -34,7 +35,8 @@ services:
       TOKEN_TTL_SECONDS: "120"
       RATE_LIMIT_EVERY: "5"     # every 5th CRM read gets a 429, to exercise retries
       N8N_STATUS_URL: http://localhost:5678/webhook/ops-status
-    volumes: ["./mock-apis:/app:ro"]
+      SAMPLE_DATA: /zoho/sample_data.json
+    volumes: ["./mock-apis:/app:ro", "./zoho:/zoho:ro"]
     ports: ["8080:8080"]
 
   n8n:
@@ -59,14 +61,16 @@ services:
       N8N_PERSONALIZATION_ENABLED: "false"
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
       NODE_FUNCTION_ALLOW_BUILTIN: crypto
-      # Values the workflows read with $env (in production: n8n credentials / a secret manager)
-      ZOHO_ACCOUNTS_URL: http://mock-apis:8080
-      ZOHO_API_URL: http://mock-apis:8080
-      ZOHO_CLIENT_ID: kivi-local-client
-      ZOHO_CLIENT_SECRET: kivi-local-secret
-      ZOHO_REFRESH_TOKEN: kivi-local-refresh
-      ZOHO_BOOKS_ORG_ID: "700000001"
-      CHAT_WEBHOOK_URL: http://mock-apis:8080/chat/webhook
+      # Values the workflows read with $env (in production: n8n credentials / a secret manager).
+      # Defaults point at the local mock. `docker compose --env-file .env.zoho up -d` (or
+      # scripts/use-real-zoho.sh) points them at your real Zoho account instead.
+      ZOHO_ACCOUNTS_URL: ${ZOHO_ACCOUNTS_URL:-http://mock-apis:8080}
+      ZOHO_API_URL: ${ZOHO_API_URL:-http://mock-apis:8080}
+      ZOHO_CLIENT_ID: ${ZOHO_CLIENT_ID:-kivi-local-client}
+      ZOHO_CLIENT_SECRET: ${ZOHO_CLIENT_SECRET:-kivi-local-secret}
+      ZOHO_REFRESH_TOKEN: ${ZOHO_REFRESH_TOKEN:-kivi-local-refresh}
+      ZOHO_BOOKS_ORG_ID: ${ZOHO_BOOKS_ORG_ID:-700000001}
+      CHAT_WEBHOOK_URL: ${CHAT_WEBHOOK_URL:-http://mock-apis:8080/chat/webhook}
       HELPDESK_SIGNING_SECRET: helpdesk-local-secret
     ports: ["5678:5678"]
     volumes:

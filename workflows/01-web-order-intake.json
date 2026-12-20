@@ -223,7 +223,7 @@
         -200
       ],
       "parameters": {
-        "url": "={{ $env.ZOHO_API_URL }}/crm/v2/Contacts/search",
+        "url": "={{ $env.ZOHO_API_URL }}/crm/v8/Contacts/search",
         "sendQuery": true,
         "queryParameters": {
           "parameters": [

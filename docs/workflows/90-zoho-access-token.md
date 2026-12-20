@@ -10,7 +10,10 @@ refresh it (Zoho limits how often you can).
 2. *Still valid?* Use it if it has more than 60 seconds left.
 3. Otherwise *Refresh access token*: `POST /oauth/v2/token` with
    `grant_type=refresh_token`, client id and secret (from environment variables here; n8n
-   credentials or a secret manager in production), and *Cache new token* with its expiry.
+   credentials or a secret manager in production), *Check token response*, and *Cache new
+   token* with its expiry. Zoho answers a wrong client id, secret or refresh token with
+   HTTP 200 and an `error` field, so the check fails the run with that error instead of
+   caching an empty token.
 
 **Shared cache rules.** 02 writes a token back here if it had to refresh after a 401;
 03 deletes the cache when Books says 401. Both came from a bug the end-to-end tests caught:

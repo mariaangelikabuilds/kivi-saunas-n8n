@@ -114,10 +114,16 @@ DECLARE
     v_sub       numeric;
     v_warn      text;
 BEGIN
-    SELECT string_agg(l->>'sku', ', ') INTO v_unknown
+    -- A CRM product with no Product_Code arrives as a null sku: name it instead of letting
+    -- string_agg skip it (string_agg ignores nulls, which would wave the order through).
+    SELECT string_agg(coalesce(l->>'sku', '(product with no code)'), ', ') INTO v_unknown
     FROM jsonb_array_elements(p->'lines') l
     LEFT JOIN products pr ON pr.sku = l->>'sku'
     WHERE pr.sku IS NULL;
+    IF jsonb_array_length(coalesce(p->'lines', '[]'::jsonb)) = 0 THEN
+        RETURN QUERY SELECT 'rejected', NULL::text, 'CRM sales order has no line items';
+        RETURN;
+    END IF;
     IF v_unknown IS NOT NULL THEN
         RETURN QUERY SELECT 'rejected', NULL::text, 'Unknown SKU in CRM: ' || v_unknown;
         RETURN;
