@@ -189,3 +189,101 @@ CREATE TABLE dq_issues (
     resolved_at     timestamptz,
     UNIQUE (check_name, entity, entity_id)
 );
+
+-- ---------- AI enquiry triage (workflow 08) ----------
+-- Website enquiries in free text. The AI reads them; checks in workflow 08 decide whether
+-- its reading can be trusted. Prices always come from this database, never from the AI.
+CREATE TABLE enquiries (
+    id              serial PRIMARY KEY,
+    enquiry_ref     text NOT NULL UNIQUE,     -- the website form's own id (idempotency key)
+    from_email      text NOT NULL,
+    from_name       text,
+    subject         text NOT NULL DEFAULT '',
+    message         text NOT NULL,
+    received_at     timestamptz NOT NULL DEFAULT now(),
+    status          text NOT NULL DEFAULT 'new'
+                    CHECK (status IN ('new', 'auto_quoted', 'needs_review', 'routed_to_support', 'failed')),
+    review_reasons  jsonb NOT NULL DEFAULT '[]'
+);
+
+-- One row per call to the AI: what was asked, what came back, what the checks said.
+-- This is the audit trail for "why did the AI say that?" and the data the eval reads.
+CREATE TABLE ai_runs (
+    id              bigserial PRIMARY KEY,
+    enquiry_id      int NOT NULL REFERENCES enquiries(id),
+    prompt_version  text NOT NULL,
+    model           text,
+    latency_ms      int,
+    input_tokens    int,
+    output_tokens   int,
+    stop_reason     text,
+    extracted       jsonb,                    -- the AI's answer, parsed
+    checks          jsonb NOT NULL,           -- every check, passed or failed, with its reason
+    ai_errors       int NOT NULL,             -- checks that show the AI got something wrong
+    business_flags  int NOT NULL,             -- correct reading, but a person should decide
+    outcome         text NOT NULL,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE quotes (
+    id              serial PRIMARY KEY,
+    quote_number    text NOT NULL UNIQUE,
+    enquiry_id      int NOT NULL UNIQUE REFERENCES enquiries(id),
+    customer_email  text NOT NULL,
+    status          text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'accepted', 'lost')),
+    subtotal        numeric(12,2) NOT NULL,
+    gst             numeric(12,2) NOT NULL,
+    total           numeric(12,2) NOT NULL,
+    crm_lead_id     text,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE quote_lines (
+    id              serial PRIMARY KEY,
+    quote_id        int NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+    sku             text NOT NULL REFERENCES products(sku),
+    qty             int NOT NULL CHECK (qty BETWEEN 1 AND 20),
+    unit_price      numeric(10,2) NOT NULL,
+    line_total      numeric(12,2) NOT NULL
+);
+
+-- ---------- Bank reconciliation (workflow 09) ----------
+CREATE TABLE bank_transactions (
+    id              serial PRIMARY KEY,
+    line_hash       text NOT NULL UNIQUE,     -- the same statement line loaded twice is ignored
+    statement_date  date NOT NULL,
+    description     text NOT NULL,
+    amount          numeric(12,2) NOT NULL,   -- + money in, - money out
+    bank_ref        text,
+    status          text NOT NULL DEFAULT 'unmatched'
+                    CHECK (status IN ('unmatched', 'matched', 'needs_review', 'ignored')),
+    review_reason   text,
+    loaded_at       timestamptz NOT NULL DEFAULT now()
+);
+
+-- How each bank line was matched. One bank line can pay several invoices.
+CREATE TABLE bank_matches (
+    id               serial PRIMARY KEY,
+    bank_txn_id      int NOT NULL REFERENCES bank_transactions(id),
+    invoice_id       int NOT NULL REFERENCES invoices(id),
+    amount           numeric(12,2) NOT NULL,
+    rule             text NOT NULL,           -- which matching pass found it
+    books_payment_id text,                    -- set once the payment is recorded in Zoho Books
+    payment_id       int REFERENCES payments(id),
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (bank_txn_id, invoice_id)
+);
+
+-- ---------- Google Cloud export (workflow 10) ----------
+CREATE TABLE export_runs (
+    id              serial PRIMARY KEY,
+    target          text NOT NULL,            -- e.g. gs://bucket/order_lines
+    from_date       date NOT NULL,
+    to_date         date NOT NULL,
+    files           jsonb NOT NULL,           -- one entry per partition file: name, rows, md5
+    row_count       int NOT NULL,
+    revenue_ex_gst  numeric(14,2) NOT NULL,
+    bigquery_job_id text,
+    status          text NOT NULL,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);

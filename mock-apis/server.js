@@ -9,6 +9,11 @@
 // simplified. The same workflows run against a real Zoho account by changing base URLs and
 // credentials (see docs/zoho-setup.md).
 //
+// It also imitates the Claude Messages API (POST /llm/v1/messages) for workflow 08, answering
+// from ai/enquiries.json so the AI step runs offline and repeatably. Some of those answers are
+// deliberately wrong, to show the checks catching them. With a real key (see docs/ai-triage.md)
+// workflow 08 calls the real API instead.
+//
 // It also serves the HTML status page at / (see public/).
 // No dependencies: plain Node.js http module.
 
@@ -23,12 +28,18 @@ const CLIENT_ID = process.env.ZOHO_CLIENT_ID || 'kivi-local-client';
 const CLIENT_SECRET = process.env.ZOHO_CLIENT_SECRET || 'kivi-local-secret';
 const REFRESH_TOKEN = process.env.ZOHO_REFRESH_TOKEN || 'kivi-local-refresh';
 const BOOKS_ORG_ID = process.env.ZOHO_BOOKS_ORG_ID || '700000001';
+const LLM_KEY = process.env.LLM_API_KEY || 'local-llm-key';
+const AI_FIXTURES = (() => {
+  try { return JSON.parse(fs.readFileSync(process.env.AI_FIXTURES || path.join(__dirname, '..', 'ai', 'enquiries.json'), 'utf8')).enquiries; }
+  catch (e) { return []; }
+})();
 const SAMPLE = JSON.parse(fs.readFileSync(process.env.SAMPLE_DATA || path.join(__dirname, '..', 'zoho', 'sample_data.json'), 'utf8'));
 
 const config = {
   tokenTtlSeconds: Number(process.env.TOKEN_TTL_SECONDS || 120),
   rateLimitEvery: Number(process.env.RATE_LIMIT_EVERY || 0), // every Nth CRM read returns 429 (0 = off)
   contactSearchDelayMs: 0, // set via /admin/config to reproduce the slow-CRM incident
+  llmOverloaded: 0,         // the next N AI calls get HTTP 529 "overloaded", to test retries
   crmOutage: false,         // set via /admin/config to make CRM reads fail with 503
 };
 
@@ -44,7 +55,8 @@ function emptyState() {
     crmReads: 0,
     requests: [],              // last 500 requests, for tests and debugging
     chat: [],                  // messages posted to the chat webhook
-    crm: { Contacts: [], Products: [], Sales_Orders: [] },
+    crm: { Contacts: [], Products: [], Sales_Orders: [], Leads: [] },
+    llmCalls: [],              // what the AI was asked (model, prompt size), for tests
     books: {
       taxes: [{ tax_id: '700000000000001', tax_name: 'GST', tax_percentage: 10, tax_type: 'tax' }],
       contacts: [], items: [], invoices: [],
@@ -192,13 +204,13 @@ function crmInsert(module, body, res) {
   if (!rows.length) return send(res, 400, { code: 'INVALID_DATA', message: 'body must have a data array', status: 'error' });
   const data = rows.map((r) => {
     if (module === 'Products' && !r.Product_Name) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: 'Product_Name' }, message: 'required field not found', status: 'error' };
-    if (module === 'Contacts' && !r.Last_Name) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: 'Last_Name' }, message: 'required field not found', status: 'error' };
+    if ((module === 'Contacts' || module === 'Leads') && !r.Last_Name) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: 'Last_Name' }, message: 'required field not found', status: 'error' };
     if (module === 'Sales_Orders' && (!r.Subject || !(r.Ordered_Items || []).length)) return { code: 'MANDATORY_NOT_FOUND', details: { api_name: !r.Subject ? 'Subject' : 'Ordered_Items' }, message: 'required field not found', status: 'error' };
     const id = newId('57257670009');
     const mod = nowSydney();
     let rec;
     if (module === 'Sales_Orders') rec = salesOrder(id, r, mod);
-    else rec = { id, ...r, Modified_Time: mod, ...(module === 'Contacts' ? { Full_Name: `${r.First_Name || ''} ${r.Last_Name}`.trim() } : {}) };
+    else rec = { id, ...r, Modified_Time: mod, ...(['Contacts', 'Leads'].includes(module) ? { Full_Name: `${r.First_Name || ''} ${r.Last_Name}`.trim() } : {}) };
     state.crm[module].push(rec);
     return { code: 'SUCCESS', details: { id, Modified_Time: mod, Created_Time: mod }, message: 'record added', status: 'success' };
   });
@@ -264,7 +276,7 @@ async function handle(req, res) {
 
   // --- Zoho CRM v8 ---
   let m;
-  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders)\/search$/)) && req.method === 'GET') {
+  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders|Leads)\/search$/)) && req.method === 'GET') {
     if (!requireToken(req, res) || rateLimited(res)) return;
     if (m[1] === 'Contacts' && config.contactSearchDelayMs) await sleep(config.contactSearchDelayMs);
     const email = (url.searchParams.get('email') || '').trim().toLowerCase();
@@ -274,14 +286,14 @@ async function handle(req, res) {
     return send(res, 200, { data: found.map((r) => { const { Ordered_Items, ...rest } = withLookupNames(r); return rest; }),
                             info: { count: found.length, more_records: false } });
   }
-  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders)\/(\d+)$/)) && req.method === 'GET') {
+  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders|Leads)\/(\d+)$/)) && req.method === 'GET') {
     if (!requireToken(req, res) || rateLimited(res)) return;
     if (config.crmOutage) return send(res, 503, { code: 'SERVICE_UNAVAILABLE', message: 'CRM is temporarily unavailable' });
     const rec = state.crm[m[1]].find((r) => r.id === m[2]);
     if (!rec) return crmNoData(res);
     return send(res, 200, { data: [withLookupNames(rec)] });
   }
-  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders)$/))) {
+  if ((m = p.match(/^\/crm\/v8\/(Contacts|Products|Sales_Orders|Leads)$/))) {
     if (req.method === 'GET') return crmRead(m[1], url, res, req);
     if (req.method === 'POST') {
       if (!requireToken(req, res)) return;
@@ -367,6 +379,32 @@ async function handle(req, res) {
     }
   }
 
+  // --- Claude Messages API (mock) ---
+  // Same request and response shape as POST https://api.anthropic.com/v1/messages with
+  // structured outputs (output_config.format = json_schema). Errors use Anthropic's envelope.
+  if (p === '/llm/v1/messages' && req.method === 'POST') {
+    const err = (status, type, message) => send(res, status, { type: 'error', error: { type, message } });
+    if (req.headers['x-api-key'] !== LLM_KEY) return err(401, 'authentication_error', 'invalid x-api-key');
+    if (!req.headers['anthropic-version']) return err(400, 'invalid_request_error', 'anthropic-version: header is required');
+    if (config.llmOverloaded > 0) { config.llmOverloaded--; return err(529, 'overloaded_error', 'Overloaded'); }
+    if (!body.model || !body.max_tokens || !Array.isArray(body.messages)) return err(400, 'invalid_request_error', 'model, max_tokens and messages are required');
+    const fmt = body.output_config && body.output_config.format;
+    if (!fmt || fmt.type !== 'json_schema' || !fmt.schema) return err(400, 'invalid_request_error', 'this mock only answers structured-output requests');
+    const text = body.messages.map((msg) => (typeof msg.content === 'string' ? msg.content
+      : (msg.content || []).map((c) => c.text || '').join(''))).join('\n');
+    const fx = AI_FIXTURES.find((f) => text.includes(f.message));
+    const blank = Object.fromEntries(Object.keys(fmt.schema.properties || {}).map((k) => [k, null]));
+    const answer = fx ? fx.mock_answer : { ...blank, intent: 'other', items: [], power_supply: 'unknown', install_location: 'unknown',
+                                            summary: 'Could not tell what this enquiry is about.', confidence: 'low' };
+    const out = JSON.stringify(answer);
+    state.llmCalls.push({ at: new Date().toISOString(), model: body.model, prompt_chars: text.length + String(body.system || '').length,
+                          matched: fx ? fx.id : null });
+    return send(res, 200, { id: 'msg_mock_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant',
+      model: body.model, content: [{ type: 'text', text: out }], stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: Math.ceil((text.length + String(body.system || '').length) / 4), output_tokens: Math.ceil(out.length / 4) } });
+  }
+  if (p === '/admin/llm-calls' && req.method === 'GET') return send(res, 200, state.llmCalls);
+
   // --- Chat incoming webhook (stands in for Slack / Zoho Cliq) ---
   if (p === '/chat/webhook' && req.method === 'POST') {
     if (!body.text) return send(res, 400, { ok: false, error: 'no_text' });
@@ -379,12 +417,12 @@ async function handle(req, res) {
   if (p === '/admin/config' && req.method === 'POST') { Object.assign(config, body); return send(res, 200, config); }
   if (p === '/admin/reset' && req.method === 'POST') {
     resetState();
-    Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false });
+    Object.assign(config, { contactSearchDelayMs: 0, crmOutage: false, llmOverloaded: 0 });
     return send(res, 200, { ok: true });
   }
   // Empty CRM and Books, to test scripts/zoho_bootstrap.py from scratch
   if (p === '/admin/empty-zoho' && req.method === 'POST') {
-    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat };
+    const keep = { tokens: state.tokens, requests: state.requests, chat: state.chat, llmCalls: state.llmCalls };
     state = { ...emptyState(), ...keep };
     return send(res, 200, { ok: true });
   }

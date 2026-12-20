@@ -295,3 +295,65 @@ BEGIN
     SELECT v_number, p->>'supplier', jsonb_array_length(p->'lines'),
            (SELECT sum(pl.qty * pl.unit_cost) FROM po_lines pl WHERE pl.po_id = v_po_id);
 END $$;
+
+-- ---------------------------------------------------------------------------------------
+-- Workflow 08: record what the AI read, what the checks said, and draft a quote when it's safe.
+-- Prices come from the products table here, never from the AI's answer.
+-- ---------------------------------------------------------------------------------------
+CREATE SEQUENCE IF NOT EXISTS quote_number_seq START 5001;
+
+CREATE OR REPLACE FUNCTION kivi_record_ai_triage(p jsonb)
+RETURNS TABLE (enquiry_ref text, outcome text, quote_number text, subtotal numeric, total numeric, reasons jsonb)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_enquiry  enquiries%ROWTYPE;
+    v_outcome  text := p->>'outcome';
+    v_quote_id int;
+    v_unknown  text;
+BEGIN
+    SELECT * INTO v_enquiry FROM enquiries WHERE id = (p->>'enquiry_id')::int FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'enquiry % not found', p->>'enquiry_id';
+    END IF;
+
+    INSERT INTO ai_runs (enquiry_id, prompt_version, model, latency_ms, input_tokens, output_tokens, stop_reason,
+                         extracted, checks, ai_errors, business_flags, outcome)
+    VALUES (v_enquiry.id, p->>'prompt_version', p->>'model', (p->>'latency_ms')::int, (p->>'input_tokens')::int,
+            (p->>'output_tokens')::int, p->>'stop_reason', p->'extracted', coalesce(p->'checks', '[]'),
+            coalesce((p->>'ai_errors')::int, 0), coalesce((p->>'business_flags')::int, 0), v_outcome);
+
+    IF v_outcome = 'auto_quoted' THEN
+        -- Belt and braces: the workflow already checked the SKUs, but the database decides.
+        SELECT string_agg(l->>'sku', ', ') INTO v_unknown
+        FROM jsonb_array_elements(p->'lines') l
+        LEFT JOIN products pr ON pr.sku = l->>'sku' AND pr.active
+        WHERE pr.sku IS NULL;
+        IF v_unknown IS NOT NULL OR jsonb_array_length(coalesce(p->'lines', '[]')) = 0 THEN
+            v_outcome := 'needs_review';
+            p := jsonb_set(p, '{reasons}', coalesce(p->'reasons', '[]') ||
+                 jsonb_build_array('Database refused the quote: unknown or no products ' || coalesce(v_unknown, '')));
+        ELSE
+            INSERT INTO quotes (quote_number, enquiry_id, customer_email, subtotal, gst, total, crm_lead_id)
+            SELECT 'Q-' || nextval('quote_number_seq'), v_enquiry.id, v_enquiry.from_email, s.sub, round(s.sub * 0.10, 2),
+                   s.sub + round(s.sub * 0.10, 2), nullif(p->>'crm_lead_id', '')
+            FROM (SELECT sum(pr.unit_price * (l->>'qty')::int) AS sub
+                  FROM jsonb_array_elements(p->'lines') l JOIN products pr ON pr.sku = l->>'sku') s
+            ON CONFLICT (enquiry_id) DO NOTHING
+            RETURNING id INTO v_quote_id;
+
+            IF v_quote_id IS NOT NULL THEN
+                INSERT INTO quote_lines (quote_id, sku, qty, unit_price, line_total)
+                SELECT v_quote_id, pr.sku, (l->>'qty')::int, pr.unit_price, pr.unit_price * (l->>'qty')::int
+                FROM jsonb_array_elements(p->'lines') l JOIN products pr ON pr.sku = l->>'sku';
+            END IF;
+        END IF;
+    END IF;
+
+    UPDATE enquiries SET status = v_outcome, review_reasons = coalesce(p->'reasons', '[]')
+    WHERE id = v_enquiry.id;
+
+    RETURN QUERY
+    SELECT v_enquiry.enquiry_ref, v_outcome, q.quote_number, q.subtotal, q.total, coalesce(p->'reasons', '[]')
+    FROM (SELECT 1) one LEFT JOIN quotes q ON q.enquiry_id = v_enquiry.id;
+END;
+$$;

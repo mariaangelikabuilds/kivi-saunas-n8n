@@ -1,7 +1,7 @@
 # Kivi Saunas ops automation: local demo stack
 # postgres  = the operations database (orders, stock, purchasing, finance, support)
-# mock-apis = a MOCK of Zoho CRM / Zoho Books / a chat webhook, plus the status page
-#             (switch to real Zoho with .env.zoho: see docs/zoho-setup.md)
+# mock-apis = a MOCK of Zoho CRM / Zoho Books / the Claude API / a chat webhook, plus the status page
+#             (switch to real Zoho with .env.zoho: docs/zoho-setup.md; real Claude with .env.ai: docs/ai-triage.md)
 # n8n       = the automation engine running the workflows in ./workflows
 services:
   postgres:
@@ -36,7 +36,8 @@ services:
       RATE_LIMIT_EVERY: "5"     # every 5th CRM read gets a 429, to exercise retries
       N8N_STATUS_URL: http://localhost:5678/webhook/ops-status
       SAMPLE_DATA: /zoho/sample_data.json
-    volumes: ["./mock-apis:/app:ro", "./zoho:/zoho:ro"]
+      AI_FIXTURES: /ai/enquiries.json
+    volumes: ["./mock-apis:/app:ro", "./zoho:/zoho:ro", "./ai:/ai:ro"]
     ports: ["8080:8080"]
 
   n8n:
@@ -72,6 +73,13 @@ services:
       ZOHO_BOOKS_ORG_ID: ${ZOHO_BOOKS_ORG_ID:-700000001}
       CHAT_WEBHOOK_URL: ${CHAT_WEBHOOK_URL:-http://mock-apis:8080/chat/webhook}
       HELPDESK_SIGNING_SECRET: helpdesk-local-secret
+      # AI enquiry triage (workflow 08). Defaults: the local mock of the Claude Messages API.
+      # .env.ai (scripts/use-real-ai.sh) switches to the real API with your own key.
+      LLM_API_URL: ${LLM_API_URL:-http://mock-apis:8080/llm}
+      LLM_API_KEY: ${ANTHROPIC_API_KEY:-local-llm-key}
+      LLM_API_VERSION: ${LLM_API_VERSION:-2023-06-01}
+      LLM_MODEL: ${LLM_MODEL:-mock-enquiry-reader}
+      LLM_EFFORT: ${LLM_EFFORT:-}
     ports: ["5678:5678"]
     volumes:
       - ./workflows:/workflows:ro

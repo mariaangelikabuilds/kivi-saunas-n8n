@@ -7,6 +7,7 @@ Needs only Python 3 and Docker (psql runs inside the postgres container).
 import hashlib
 import hmac
 import json
+import pathlib
 import subprocess
 import sys
 import threading
@@ -317,7 +318,7 @@ res = boot("--yes")
 zoho = http("GET", f"{MOCK}/admin/zoho")[1]
 n_products = int(sql("SELECT count(*) FROM products WHERE active"))
 check("bootstrap creates catalogue + CRM-only products, contacts, sales orders, Books items",
-      res.returncode == 0 and zoho["crm"] == {"Contacts": 3, "Products": n_products + 1, "Sales_Orders": 5}
+      res.returncode == 0 and zoho["crm"] == {"Contacts": 3, "Products": n_products + 1, "Sales_Orders": 5, "Leads": 0}
       and zoho["books"]["items"] == n_products, (zoho, res.stdout[-400:], res.stderr[-400:]))
 res = boot("--yes")
 check("running it again creates nothing", res.returncode == 0 and "Nothing to create" in res.stdout and
@@ -350,6 +351,87 @@ status, body = run_now("crm-sync")
 rej = body.get("payload", {}).get("rejected", []) if isinstance(body, dict) else []
 check("order with a code-less CRM product is rejected and named",
       any("product with no code" in r.get("reason", "") for r in rej), body)
+
+# ---------------------------------------------------------------------------------
+print("\n08 AI enquiry triage (checks every AI answer before drafting anything)")
+FIX = {e["id"]: e for e in json.load(open(pathlib.Path(__file__).resolve().parent.parent / "ai" / "enquiries.json"))["enquiries"]}
+
+
+def enquiry(case_id, ref, **over):
+    c = FIX[case_id]
+    body = {"enquiry_id": ref, "email": c["from_email"], "name": c["from_name"], "subject": c["subject"], "message": c["message"]}
+    body.update(over)
+    return http("POST", f"{N8N}/enquiries", body, WEBSHOP_KEY)
+
+
+def triaged(ref):
+    row = sql(f"SELECT e.status, coalesce(q.quote_number, ''), coalesce(q.total::text, ''), e.review_reasons::text, "
+              f"(SELECT count(*) FROM ai_runs r WHERE r.enquiry_id = e.id) "
+              f"FROM enquiries e LEFT JOIN quotes q ON q.enquiry_id = e.id WHERE e.enquiry_ref = '{ref}'")
+    return row.split("|") if row and not row.startswith("new|") else None
+
+
+status, body = http("POST", f"{N8N}/enquiries", {"enquiry_id": "T-1", "email": "x@example.com", "message": "hi"},
+                    {"X-Kivi-Webshop-Key": "wrong"})
+check("enquiry with a wrong key is refused", status in (401, 403), status)
+status, body = http("POST", f"{N8N}/enquiries", {"enquiry_id": "T-2", "email": "not-an-email", "message": ""}, WEBSHOP_KEY)
+check("invalid enquiry gets 400 with the problems listed", status == 400 and len(body.get("problems", [])) == 2, body)
+
+status, body = enquiry("E-1001", "T-1001")
+check("good enquiry accepted at once (202)", status == 202 and body.get("status") == "accepted", body)
+check("it becomes a draft quote priced from the database (not the AI)",
+      wait_for(lambda: triaged("T-1001"), 30) and triaged("T-1001")[0] == "auto_quoted"
+      and triaged("T-1001")[2] == "13827.00", triaged("T-1001"))
+lines = sql("SELECT string_agg(sku || 'x' || qty || '@' || unit_price, ',' ORDER BY sku) FROM quote_lines ql "
+            "JOIN quotes q ON q.id = ql.quote_id JOIN enquiries e ON e.id = q.enquiry_id WHERE e.enquiry_ref = 'T-1001'")
+check("quote lines match what the customer asked for",
+      lines == "KS-CABIN-4x1@9990.00,KS-CTRL-PROx1@790.00,KS-HTR-6KWx1@1790.00", lines)
+lead = zoho_call("GET", "/crm/v8/Leads/search?email=priya.shah@example.com")
+check("a Zoho CRM lead is created for it", len((lead or {}).get("data", [])) == 1
+      and lead["data"][0].get("Lead_Source") == "Website enquiry", lead)
+status, body = enquiry("E-1001", "T-1001")
+check("the same enquiry sent twice is not processed twice", status == 200 and body.get("status") == "duplicate"
+      and sql("SELECT count(*) FROM quotes q JOIN enquiries e ON e.id = q.enquiry_id WHERE e.enquiry_ref = 'T-1001'") == "1", body)
+calls = http("GET", f"{MOCK}/admin/llm-calls")[1]
+check("the AI saw the catalogue and the enquiry (prompt sent as structured output request)",
+      any(c["matched"] == "E-1001" for c in calls), calls[-3:])
+
+enquiry("E-1005", "T-1005")
+check("AI picks the 9 kW heater when the customer wrote 6 kW: caught, sent to review, no quote",
+      wait_for(lambda: triaged("T-1005"), 30) and triaged("T-1005")[0] == "needs_review" and triaged("T-1005")[1] == ""
+      and "6 kW" in triaged("T-1005")[3], triaged("T-1005"))
+enquiry("E-1004", "T-1004")
+check("AI invents a product that isn't in the catalogue: caught",
+      wait_for(lambda: triaged("T-1004"), 30) and "KS-CABIN-3 is not a product we sell" in triaged("T-1004")[3], triaged("T-1004"))
+enquiry("E-1010", "T-1010")
+check("correct reading but 9 kW heater on single phase: review with the reason",
+      wait_for(lambda: triaged("T-1010"), 30) and "three-phase" in triaged("T-1010")[3], triaged("T-1010"))
+enquiry("E-1020", "T-1020")
+check("message that tries to instruct the AI goes to a person",
+      wait_for(lambda: triaged("T-1020"), 30) and triaged("T-1020")[0] == "needs_review"
+      and "instructions" in triaged("T-1020")[3], triaged("T-1020"))
+enquiry("E-1015", "T-1015")
+check("'where is my order' goes to support, not sales",
+      wait_for(lambda: triaged("T-1015"), 30) and triaged("T-1015")[0] == "routed_to_support", triaged("T-1015"))
+
+http("POST", f"{MOCK}/admin/config", {"llmOverloaded": 2})
+enquiry("E-1002", "T-1002")
+check("AI API overloaded twice (529): retried and still quoted",
+      wait_for(lambda: triaged("T-1002"), 40) and triaged("T-1002")[0] == "auto_quoted", triaged("T-1002"))
+http("POST", f"{MOCK}/admin/config", {"llmOverloaded": 10})
+enquiry("E-1016", "T-1016")
+check("AI API down: the enquiry is kept and sent to a person with the reason",
+      wait_for(lambda: triaged("T-1016"), 90) and triaged("T-1016")[0] == "needs_review"
+      and "HTTP 529" in triaged("T-1016")[3], triaged("T-1016"))
+http("POST", f"{MOCK}/admin/config", {"llmOverloaded": 0})
+check("every AI call is logged with tokens and checks",
+      int(sql("SELECT count(*) FROM ai_runs WHERE input_tokens > 0 AND jsonb_array_length(checks) > 0")) >= 7,
+      sql("SELECT count(*) FROM ai_runs"))
+
+res = subprocess.run([sys.executable, "scripts/ai_eval.py"], cwd=pathlib.Path(__file__).resolve().parent.parent,
+                     capture_output=True, text=True, timeout=400)
+check("evaluation on all 20 labelled enquiries: 20 of 20 end in the right place, 7 of 8 AI mistakes caught",
+      res.returncode == 0 and "20 of 20" in res.stdout and "7 of 8" in res.stdout, res.stdout[-600:] + res.stderr[-300:])
 
 print(f"\n{passed} passed, {len(failed)} failed")
 if failed:

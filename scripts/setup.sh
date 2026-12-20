@@ -3,10 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# KIVI_ENV_FILE=.env.zoho points the workflows at a real Zoho account (scripts/use-real-zoho.sh)
-compose() { docker compose ${KIVI_ENV_FILE:+--env-file "$KIVI_ENV_FILE"} "$@"; }
+# KIVI_ENV_FILE=.env.zoho points the workflows at a real Zoho account (scripts/use-real-zoho.sh);
+# KIVI_ENV_FILE=.env.ai at the real Claude API (scripts/use-real-ai.sh). Several: ".env.zoho,.env.ai"
+ENV_ARGS=()
+IFS=',' read -ra _files <<< "${KIVI_ENV_FILE:-}"
+for f in "${_files[@]}"; do [ -n "$f" ] && ENV_ARGS+=(--env-file "$f"); done
+compose() { docker compose "${ENV_ARGS[@]}" "$@"; }
 
-echo "==> Starting Postgres, mock APIs and n8n${KIVI_ENV_FILE:+ (Zoho settings from $KIVI_ENV_FILE)}"
+echo "==> Starting Postgres, mock APIs and n8n${KIVI_ENV_FILE:+ (settings from $KIVI_ENV_FILE)}"
 compose up -d
 
 echo "==> Waiting for n8n"
@@ -26,7 +30,7 @@ n8n import:workflow --separate --input=/workflows
 
 echo "==> Publishing (activating) workflows"
 for id in kivi00errorhndlr kivi90zohotoken0 kivi01orderintke kivi02crmsync000 kivi03booksinvce \
-          kivi04lowstockpo kivi05tickets000 kivi06datachecks kivi07opsstatus0; do
+          kivi04lowstockpo kivi05tickets000 kivi06datachecks kivi07opsstatus0 kivi08aienquiry0; do
   n8n publish:workflow --id="$id" | tail -1
 done
 
@@ -36,7 +40,7 @@ for i in $(seq 1 30); do
   [ "$code" = "200" ] && break
   sleep 2
 done
-if [ -z "${KIVI_ENV_FILE:-}" ]; then
+if [[ "${KIVI_ENV_FILE:-}" != *zoho* ]]; then
   echo "==> Loading the catalogue into the mock Zoho Books (same script you'd run on a real account)"
   python3 scripts/zoho_bootstrap.py --yes | sed 's/^/    /'
 fi
